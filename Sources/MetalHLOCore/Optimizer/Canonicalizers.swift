@@ -62,12 +62,13 @@ public struct PassResult: Sendable {
 public final class ReshapeCanonicalizer: OptimizationPass, @unchecked Sendable {
 
     public let name = "reshape-canonicalizer"
-    public let invalidates: Set<AnalysisType> = [.shapes, .lifetimes]
+    public let invalidates: Set<AnalysisType> = [.shapes, .dependencies, .lifetimes, .patterns]
 
     public init() {}
 
     public func run(on function: HLOFunction, analysis: AnalysisResults) -> PassResult {
         var operations = function.operations
+        var returnValues = function.returnValues
         var changed = false
         var removedCount = 0
         var foldedCount = 0
@@ -87,8 +88,9 @@ public final class ReshapeCanonicalizer: OptimizationPass, @unchecked Sendable {
             // Check for identity reshape
             if let inputShape = analysis.shapes[op.operands[0]],
                inputShape == op.resultType.shape {
-                // Remove identity reshape - replace uses with input
+                // Remove identity reshape - replace uses (including returnValues) with input
                 operations = replaceUses(of: op.result, with: op.operands[0], in: operations)
+                returnValues = returnValues.map { $0 == op.result ? op.operands[0] : $0 }
                 indicesToRemove.insert(index)
                 changed = true
                 removedCount += 1
@@ -108,8 +110,8 @@ public final class ReshapeCanonicalizer: OptimizationPass, @unchecked Sendable {
                 )
                 operations[index] = newOp
 
-                // Mark the intermediate reshape for removal if no other uses
-                let hasOtherUses = operations.contains { otherOp in
+                // Mark the intermediate reshape for removal if no other uses (incl. returnValues)
+                let hasOtherUses = returnValues.contains(inputDef.op.result) || operations.contains { otherOp in
                     otherOp.result != op.result && otherOp.operands.contains(inputDef.op.result)
                 }
                 if !hasOtherUses {
@@ -133,7 +135,7 @@ public final class ReshapeCanonicalizer: OptimizationPass, @unchecked Sendable {
             inputs: function.inputs,
             outputTypes: function.outputTypes,
             operations: operations,
-            returnValues: function.returnValues
+            returnValues: returnValues
         )
 
         return PassResult(
@@ -172,12 +174,13 @@ public final class ReshapeCanonicalizer: OptimizationPass, @unchecked Sendable {
 public final class TransposeCanonicalizer: OptimizationPass, @unchecked Sendable {
 
     public let name = "transpose-canonicalizer"
-    public let invalidates: Set<AnalysisType> = [.shapes, .lifetimes]
+    public let invalidates: Set<AnalysisType> = [.shapes, .dependencies, .lifetimes, .patterns]
 
     public init() {}
 
     public func run(on function: HLOFunction, analysis: AnalysisResults) -> PassResult {
         var operations = function.operations
+        var returnValues = function.returnValues
         var changed = false
         var removedCount = 0
         var foldedCount = 0
@@ -197,6 +200,7 @@ public final class TransposeCanonicalizer: OptimizationPass, @unchecked Sendable
             // Check for identity transpose
             if isIdentityPermutation(permutation) {
                 operations = replaceUses(of: op.result, with: op.operands[0], in: operations)
+                returnValues = returnValues.map { $0 == op.result ? op.operands[0] : $0 }
                 indicesToRemove.insert(index)
                 changed = true
                 removedCount += 1
@@ -218,9 +222,10 @@ public final class TransposeCanonicalizer: OptimizationPass, @unchecked Sendable
                 if isIdentityPermutation(composedPerm) {
                     // Double transpose cancels out
                     operations = replaceUses(of: op.result, with: inputDef.op.operands[0], in: operations)
+                    returnValues = returnValues.map { $0 == op.result ? inputDef.op.operands[0] : $0 }
                     indicesToRemove.insert(index)
 
-                    let hasOtherUses = operations.contains { otherOp in
+                    let hasOtherUses = returnValues.contains(inputDef.op.result) || operations.contains { otherOp in
                         otherOp.result != op.result && otherOp.operands.contains(inputDef.op.result)
                     }
                     if !hasOtherUses {
@@ -243,7 +248,7 @@ public final class TransposeCanonicalizer: OptimizationPass, @unchecked Sendable
                     )
                     operations[index] = newOp
 
-                    let hasOtherUses = operations.contains { otherOp in
+                    let hasOtherUses = returnValues.contains(inputDef.op.result) || operations.contains { otherOp in
                         otherOp.result != op.result && otherOp.operands.contains(inputDef.op.result)
                     }
                     if !hasOtherUses {
@@ -268,7 +273,7 @@ public final class TransposeCanonicalizer: OptimizationPass, @unchecked Sendable
             inputs: function.inputs,
             outputTypes: function.outputTypes,
             operations: operations,
-            returnValues: function.returnValues
+            returnValues: returnValues
         )
 
         return PassResult(
@@ -323,12 +328,13 @@ public final class TransposeCanonicalizer: OptimizationPass, @unchecked Sendable
 public final class BroadcastCanonicalizer: OptimizationPass, @unchecked Sendable {
 
     public let name = "broadcast-canonicalizer"
-    public let invalidates: Set<AnalysisType> = [.shapes, .lifetimes]
+    public let invalidates: Set<AnalysisType> = [.shapes, .dependencies, .lifetimes, .patterns]
 
     public init() {}
 
     public func run(on function: HLOFunction, analysis: AnalysisResults) -> PassResult {
         var operations = function.operations
+        var returnValues = function.returnValues
         var changed = false
         var removedCount = 0
         var foldedCount = 0
@@ -348,6 +354,7 @@ public final class BroadcastCanonicalizer: OptimizationPass, @unchecked Sendable
             if let inputShape = analysis.shapes[op.operands[0]],
                inputShape == op.resultType.shape {
                 operations = replaceUses(of: op.result, with: op.operands[0], in: operations)
+                returnValues = returnValues.map { $0 == op.result ? op.operands[0] : $0 }
                 indicesToRemove.insert(index)
                 changed = true
                 removedCount += 1
@@ -398,7 +405,7 @@ public final class BroadcastCanonicalizer: OptimizationPass, @unchecked Sendable
                 )
                 operations[index] = newOp
 
-                let hasOtherUses = operations.contains { otherOp in
+                let hasOtherUses = returnValues.contains(inputDef.op.result) || operations.contains { otherOp in
                     otherOp.result != op.result && otherOp.operands.contains(inputDef.op.result)
                 }
                 if !hasOtherUses {
@@ -422,7 +429,7 @@ public final class BroadcastCanonicalizer: OptimizationPass, @unchecked Sendable
             inputs: function.inputs,
             outputTypes: function.outputTypes,
             operations: operations,
-            returnValues: function.returnValues
+            returnValues: returnValues
         )
 
         return PassResult(
@@ -456,7 +463,7 @@ public final class BroadcastCanonicalizer: OptimizationPass, @unchecked Sendable
 public final class DeadCodeEliminationPass: OptimizationPass, @unchecked Sendable {
 
     public let name = "dead-code-elimination"
-    public let invalidates: Set<AnalysisType> = [.lifetimes]
+    public let invalidates: Set<AnalysisType> = [.dependencies, .lifetimes, .patterns]
 
     public init() {}
 
@@ -503,12 +510,13 @@ public final class DeadCodeEliminationPass: OptimizationPass, @unchecked Sendabl
 public final class CommonSubexpressionEliminationPass: OptimizationPass, @unchecked Sendable {
 
     public let name = "common-subexpr-elim"
-    public let invalidates: Set<AnalysisType> = [.lifetimes]
+    public let invalidates: Set<AnalysisType> = [.dependencies, .lifetimes, .patterns]
 
     public init() {}
 
     public func run(on function: HLOFunction, analysis: AnalysisResults) -> PassResult {
         var operations = function.operations
+        var returnValues = function.returnValues
         var changed = false
         var eliminatedCount = 0
 
@@ -519,8 +527,9 @@ public final class CommonSubexpressionEliminationPass: OptimizationPass, @unchec
             let sig = computeSignature(op)
 
             if let existing = signatures[sig] {
-                // Replace this operation's result with the existing one
+                // Replace this operation's result with the existing one (including returnValues)
                 operations = replaceUses(of: op.result, with: existing, in: operations, startingFrom: index + 1)
+                returnValues = returnValues.map { $0 == op.result ? existing : $0 }
                 changed = true
                 eliminatedCount += 1
             } else {
@@ -530,7 +539,7 @@ public final class CommonSubexpressionEliminationPass: OptimizationPass, @unchec
 
         // Run DCE to remove the now-dead duplicates
         if changed {
-            var usedTensors: Set<TensorID> = Set(function.returnValues)
+            var usedTensors: Set<TensorID> = Set(returnValues)
             for op in operations.reversed() {
                 if usedTensors.contains(op.result) {
                     usedTensors.formUnion(op.operands)
@@ -544,7 +553,7 @@ public final class CommonSubexpressionEliminationPass: OptimizationPass, @unchec
             inputs: function.inputs,
             outputTypes: function.outputTypes,
             operations: operations,
-            returnValues: function.returnValues
+            returnValues: returnValues
         )
 
         return PassResult(

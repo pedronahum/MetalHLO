@@ -68,9 +68,31 @@ public final class IntegratedExecutor: @unchecked Sendable {
     /// downcast `as? MTLResidencySet` is `#available`-gated at every use.
     private var residencySet: Any?
 
-    /// True when METALHLO_EXPLICIT_BARRIERS is set at init time. Used to
-    /// gate the residency-set + unretained command-buffer paths.
+    /// Hardware event used to order pipelined command-buffer chunks when
+    /// `unifiedBuffer` uses `.hazardTrackingModeUntracked` (Metal does not
+    /// auto-synchronize untracked buffers across command buffers).
+    private let chunkSyncEvent: MTLEvent?
+
+    /// Monotonically increasing signal value for `chunkSyncEvent` (guarded by `executeLock`).
+    private var chunkEventValue: UInt64 = 0
+
+    /// True when explicit barriers + residency set + unretained command buffers
+    /// are enabled (default ON; opt out with METALHLO_EXPLICIT_BARRIERS=0, or
+    /// disabled under METALHLO_PROFILE_PER_OP=1).
     private let useDispatchOpts: Bool
+
+    /// Direct-output entries (computed outputs written straight into their
+    /// returned per-execute MTLBuffer instead of unifiedBuffer + memcpy).
+    private let directOutputEntries: [(name: String, byteSize: Int)]
+
+    /// Maps direct output tensor ID -> index into `directOutputEntries`.
+    private let directOutputSlotMap: [String: Int]
+
+    /// Cached env-flag: zero-copy fresh output buffers per execute() (default ON).
+    private let zeroCopyOutputs: Bool
+
+    /// Cached env-flag: always zero full unified slab (diagnostic escape hatch).
+    private let alwaysZeroSlab: Bool
 
     // NOTE: an MTLIndirectCommandBuffer migration was attempted here. It
     // *does* run the full program from a single `executeCommandsInBuffer`
@@ -101,6 +123,9 @@ public final class IntegratedExecutor: @unchecked Sendable {
         /// per-execute lookup. `name` is the *resolved* (post-view-chain)
         /// tensor id; `extraOffset` is the view byte offset baked in.
         case input(name: String, extraOffset: Int, index: Int)
+        /// `setBuffer(directOutputs[slot], offset:)` — writes or reads a
+        /// per-execute direct output buffer with zero slab memcpy.
+        case directOutput(slot: Int, extraOffset: Int, index: Int)
     }
 
     /// A byte range inside the unified buffer this op reads or writes.
@@ -111,6 +136,12 @@ public final class IntegratedExecutor: @unchecked Sendable {
         let lo: Int       // start byte
         let hi: Int       // end byte (exclusive)
         let isWrite: Bool // true for write, false for read
+    }
+
+    /// Direct-output access entry for barrier analysis.
+    fileprivate struct DirectAccess {
+        let slot: Int
+        let isWrite: Bool
     }
 
     /// Per-op cached dispatch + bindings. Reading the three executable
@@ -130,6 +161,8 @@ public final class IntegratedExecutor: @unchecked Sendable {
         /// Drives the explicit-barrier insertion when hazard tracking is
         /// off; ignored otherwise.
         let unifiedRanges: [UnifiedRange]
+        /// Direct output slots this op reads / writes.
+        let directAccesses: [DirectAccess]
     }
 
     /// Configuration.
@@ -220,9 +253,17 @@ public final class IntegratedExecutor: @unchecked Sendable {
         // RAW races. Fall back to the safe path for measurement.
         let bufferSize = max(executable.memoryPlan.totalBytes, 256)
         let env = ProcessInfo.processInfo.environment
+        // Default ON: MLX-style untracked unified buffer + MTLResidencySet +
+        // unretained command buffers + explicit sub-buffer memoryBarriers.
+        // Opt out with METALHLO_EXPLICIT_BARRIERS=0; also disabled under
+        // METALHLO_PROFILE_PER_OP=1 (separate encoder per op).
         let untrackedHazards =
-            env["METALHLO_EXPLICIT_BARRIERS"] == "1" &&
+            env["METALHLO_EXPLICIT_BARRIERS"] != "0" &&
             env["METALHLO_PROFILE_PER_OP"] != "1"
+        let zeroCopyOutputs = env["METALHLO_ZEROCOPY_OUTPUTS"] != "0"
+        self.zeroCopyOutputs = zeroCopyOutputs
+        self.alwaysZeroSlab = env["METALHLO_ALWAYS_ZERO_SLAB"] == "1"
+
         let unifiedOpts: MTLResourceOptions = untrackedHazards
             ? [.storageModeShared, .hazardTrackingModeUntracked]
             : [.storageModeShared]
@@ -238,14 +279,34 @@ public final class IntegratedExecutor: @unchecked Sendable {
             self.unifiedBuffer.label = "\(label)_unified"
         }
 
-        // Initialize output buffer pool if enabled
-        if config.enableOutputPooling {
+        // Only pre-allocate the output buffer pool when pooling is enabled AND
+        // zero-copy fresh outputs are disabled (when zeroCopyOutputs is true,
+        // the pool is never acquired and pre-allocating 3× output memory is pure waste).
+        if config.enableOutputPooling && !zeroCopyOutputs {
             self.outputBufferPool = OutputBufferPool(
                 device: device,
                 outputSpecs: executable.outputSpecs,
                 poolSize: config.outputPoolSize
             )
         }
+
+        // Build direct-output table for outputs excluded from unifiedBuffer.
+        var directEntries: [(name: String, byteSize: Int)] = []
+        var directSlotMap: [String: Int] = [:]
+        for name in executable.outputOrder where executable.memoryPlan.directOutputs.contains(name) {
+            if let spec = executable.outputSpecs[name], directSlotMap[name] == nil {
+                directSlotMap[name] = directEntries.count
+                directEntries.append((name: name, byteSize: spec.byteSize))
+            }
+        }
+        // Fallback for executables constructed without outputOrder populated
+        for (name, spec) in executable.outputSpecs.sorted(by: { $0.key < $1.key })
+            where executable.memoryPlan.directOutputs.contains(name) && directSlotMap[name] == nil {
+            directSlotMap[name] = directEntries.count
+            directEntries.append((name: name, byteSize: spec.byteSize))
+        }
+        self.directOutputEntries = directEntries
+        self.directOutputSlotMap = directSlotMap
 
         // Build the per-op resolved plan once. Walk every binding through
         // the view chain + memory plan now so the encode hot path skips
@@ -261,6 +322,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
             var resolved: [ResolvedBinding] = []
             resolved.reserveCapacity(bindings.count)
             var ranges: [UnifiedRange] = []
+            var directAccs: [DirectAccess] = []
             for binding in bindings {
                 // Record unified-buffer access ranges so the barrier-edge
                 // computation below can spot RAW/WAR/WAW overlaps.
@@ -275,6 +337,12 @@ public final class IntegratedExecutor: @unchecked Sendable {
                         ranges.append(UnifiedRange(lo: offset, hi: offset + size, isWrite: false))
                     }
                 }
+                func recordDirectAccess(_ slot: Int) {
+                    let isWrite = (binding.access == .write || binding.access == .readWrite)
+                    let isRead = (binding.access == .read || binding.access == .readWrite)
+                    if isWrite { directAccs.append(DirectAccess(slot: slot, isWrite: true)) }
+                    if isRead { directAccs.append(DirectAccess(slot: slot, isWrite: false)) }
+                }
                 switch binding.source {
                 case .scalar(let value):
                     resolved.append(.scalar(value: value, index: binding.index))
@@ -287,10 +355,18 @@ public final class IntegratedExecutor: @unchecked Sendable {
                     resolved.append(.constant(buffer: buf, offset: binding.offset, index: binding.index))
                 case .input(let name):
                     let (baseName, viewOffset) = executable.resolveViewChain(name)
-                    resolved.append(.input(name: baseName, extraOffset: binding.offset + viewOffset, index: binding.index))
+                    if let slot = directSlotMap[baseName] {
+                        resolved.append(.directOutput(slot: slot, extraOffset: binding.offset + viewOffset, index: binding.index))
+                        recordDirectAccess(slot)
+                    } else {
+                        resolved.append(.input(name: baseName, extraOffset: binding.offset + viewOffset, index: binding.index))
+                    }
                 case .output(let name):
                     let (baseName, viewOffset) = executable.resolveViewChain(name)
-                    if let off = memoryPlan.tensorOffsets[baseName] {
+                    if let slot = directSlotMap[baseName] {
+                        resolved.append(.directOutput(slot: slot, extraOffset: binding.offset + viewOffset, index: binding.index))
+                        recordDirectAccess(slot)
+                    } else if let off = memoryPlan.tensorOffsets[baseName] {
                         let finalOff = off + binding.offset + viewOffset
                         resolved.append(.unified(offset: finalOff, index: binding.index))
                         recordUnifiedRange(finalOff)
@@ -314,12 +390,14 @@ public final class IntegratedExecutor: @unchecked Sendable {
                 sharedMemoryBytes: executable.sharedMemorySizes[opID] ?? 0,
                 threadgroupBufferCount: executable.threadgroupBufferCounts[opID] ?? 1,
                 opID: opID,
-                unifiedRanges: ranges
+                unifiedRanges: ranges,
+                directAccesses: directAccs
             ))
         }
         self.resolvedPlanOrdered = planArr
         self.barrierBeforeOp = Self.computeBarrierEdges(plan: planArr)
         self.useDispatchOpts = untrackedHazards
+        self.chunkSyncEvent = untrackedHazards ? device.makeEvent() : nil
 
         // MLX-style residency set holding the unified buffer + all constant
         // buffers. The Metal driver stops re-validating residency of these
@@ -365,6 +443,8 @@ public final class IntegratedExecutor: @unchecked Sendable {
         var result = Set<Int>()
         var pendingWrites: [UnifiedRange] = []
         var pendingReads: [UnifiedRange] = []
+        var pendingDirectWrites = Set<Int>()
+        var pendingDirectReads = Set<Int>()
 
         @inline(__always) func overlaps(_ a: UnifiedRange, _ b: UnifiedRange) -> Bool {
             return a.lo < b.hi && b.lo < a.hi
@@ -384,10 +464,27 @@ public final class IntegratedExecutor: @unchecked Sendable {
                 }
                 if conflict { break }
             }
+            if !conflict {
+                for d in op.directAccesses {
+                    if d.isWrite {
+                        if pendingDirectWrites.contains(d.slot) || pendingDirectReads.contains(d.slot) {
+                            conflict = true
+                            break
+                        }
+                    } else {
+                        if pendingDirectWrites.contains(d.slot) {
+                            conflict = true
+                            break
+                        }
+                    }
+                }
+            }
             if conflict {
                 result.insert(i)
                 pendingWrites.removeAll(keepingCapacity: true)
                 pendingReads.removeAll(keepingCapacity: true)
+                pendingDirectWrites.removeAll(keepingCapacity: true)
+                pendingDirectReads.removeAll(keepingCapacity: true)
             }
             // Record this op's accesses as pending for subsequent ops.
             for r in op.unifiedRanges {
@@ -395,6 +492,13 @@ public final class IntegratedExecutor: @unchecked Sendable {
                     pendingWrites.append(r)
                 } else {
                     pendingReads.append(r)
+                }
+            }
+            for d in op.directAccesses {
+                if d.isWrite {
+                    pendingDirectWrites.insert(d.slot)
+                } else {
+                    pendingDirectReads.insert(d.slot)
                 }
             }
         }
@@ -463,9 +567,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
         // fresh-per-execute for diagnostics.
         if ProcessInfo.processInfo.environment["METALHLO_FRESH_UNIFIED"] == "1" {
             let bufferSize = unifiedBuffer.length
-            let untrackedHazards =
-                ProcessInfo.processInfo.environment["METALHLO_EXPLICIT_BARRIERS"] == "1"
-            let opts: MTLResourceOptions = untrackedHazards
+            let opts: MTLResourceOptions = useDispatchOpts
                 ? [.storageModeShared, .hazardTrackingModeUntracked]
                 : [.storageModeShared]
             if let fresh = device.makeBuffer(length: bufferSize, options: opts) {
@@ -473,7 +575,23 @@ public final class IntegratedExecutor: @unchecked Sendable {
                 unifiedBuffer = fresh
             }
         }
-        memset(unifiedBuffer.contents(), 0, unifiedBuffer.length)
+        // Only zero the specific unified-buffer ranges that require zero-init
+        // (f32 atomic add-scatter). Skipping the full-slab memset saves
+        // 0.3–1.1 ms per execute() and avoids dirtying CPU caches before GPU writes.
+        if alwaysZeroSlab {
+            memset(unifiedBuffer.contents(), 0, unifiedBuffer.length)
+        } else if !executable.memoryPlan.zeroInitRanges.isEmpty {
+            let base = unifiedBuffer.contents()
+            for r in executable.memoryPlan.zeroInitRanges {
+                memset(base.advanced(by: r.offset), 0, r.length)
+            }
+        }
+
+        // Allocate per-execute direct output buffers so kernels write straight
+        // into caller-owned buffers with zero extractOutputs() memcpy.
+        // Kept alive in this local array past waitUntilCompleted() so unretained
+        // command buffers always see valid allocations.
+        let directOutputBuffers = try allocateDirectOutputBuffers()
 
         // Create command buffer. With `useDispatchOpts` (METALHLO_EXPLICIT_
         // BARRIERS=1) we use `retainedReferences=false` — Metal then skips
@@ -524,12 +642,8 @@ public final class IntegratedExecutor: @unchecked Sendable {
         // every step avoids the StableHLO view-chain walk and the three
         // Dictionary lookups (pipelines / dispatches / bindings) per op.
         let perOpBarrier = ProcessInfo.processInfo.environment["METALHLO_BARRIER_PER_OP"] == "1"
-        // When METALHLO_PROFILE_PER_OP is on, each op opens its own encoder
-        // — intra-encoder barriers don't cross encoder boundaries, so our
-        // explicit-barriers-with-untracked-hazards path can't guarantee
-        // ordering. Force the per-op-barrier fallback (cheap; it's just a
-        // measurement mode).
-        let useExplicitBarriers = ProcessInfo.processInfo.environment["METALHLO_EXPLICIT_BARRIERS"] == "1"
+        // Explicit barriers match `useDispatchOpts` (untracked unified buffer).
+        let useExplicitBarriers = useDispatchOpts
         let barrierSet = barrierBeforeOp
         let debugDispatch = ProcessInfo.processInfo.environment["METALHLO_DEBUG_DISPATCH"] != nil
         let unified = unifiedBuffer
@@ -620,6 +734,8 @@ public final class IntegratedExecutor: @unchecked Sendable {
                         throw IntegratedExecutorError.missingInput(name)
                     }
                     opEncoder.setBuffer(inputBuffer, offset: extraOffset, index: index)
+                case .directOutput(let slot, let extraOffset, let index):
+                    opEncoder.setBuffer(directOutputBuffers[slot], offset: extraOffset, index: index)
                 }
             }
             if opPlan.sharedMemoryBytes > 0 {
@@ -659,7 +775,17 @@ public final class IntegratedExecutor: @unchecked Sendable {
         // end it on every exit path so the error propagates as a clean Swift
         // throw instead of a SIGABRT.
         var openEncoder: MTLComputeCommandEncoder? = perOpProfilingActive ? nil : encoder
-        defer { openEncoder?.endEncoding() }
+        var lastCommittedChunk: MTLCommandBuffer? = nil
+        var finalCompleted = false
+        defer {
+            openEncoder?.endEncoding()
+            // If we exit early via throw after committing an earlier pipelined
+            // chunk, wait for that chunk to finish before releasing local
+            // directOutputBuffers / inputs (required for unretained CBs).
+            if !finalCompleted, let committed = lastCommittedChunk {
+                committed.waitUntilCompleted()
+            }
+        }
 
         for i in 0..<plan.count {
             // Per-op encoder path when profiling is on — gives one sample
@@ -694,8 +820,16 @@ public final class IntegratedExecutor: @unchecked Sendable {
             if pipelined && (i + 1) % pipelineChunk == 0 && (i + 1) < plan.count {
                 encoder.endEncoding()
                 openEncoder = nil
+                if useDispatchOpts, let event = chunkSyncEvent {
+                    chunkEventValue += 1
+                    commandBuffer.encodeSignalEvent(event, value: chunkEventValue)
+                }
                 commandBuffer.commit()
+                lastCommittedChunk = commandBuffer
                 commandBuffer = try makeConfiguredCommandBuffer()
+                if useDispatchOpts, let event = chunkSyncEvent {
+                    commandBuffer.encodeWaitForEvent(event, value: chunkEventValue)
+                }
                 guard let nextEncoder = commandBuffer.makeComputeCommandEncoder() else {
                     throw IntegratedExecutorError.encoderCreationFailed
                 }
@@ -742,6 +876,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
         // it is now correct (#18 BERT cross-call NaN context).
         var gpuTimeMs: Double = 0
         commandBuffer.waitUntilCompleted()
+        finalCompleted = true
         if config.synchronous {
             gpuTimeMs = Double(DispatchTime.now().uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000
         }
@@ -839,8 +974,8 @@ public final class IntegratedExecutor: @unchecked Sendable {
             throw IntegratedExecutorError.executionFailed(error.localizedDescription)
         }
 
-        // Extract outputs (this adds overhead that shouldn't be counted in GPU time)
-        let outputs = try extractOutputs(inputs: inputs)
+        // Extract outputs (direct outputs are returned with zero memcpy)
+        let outputs = try extractOutputs(inputs: inputs, directOutputBuffers: directOutputBuffers)
 
         let executionTimeMs = Double(DispatchTime.now().uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000
 
@@ -868,10 +1003,18 @@ public final class IntegratedExecutor: @unchecked Sendable {
     ) {
         let startTime = DispatchTime.now()
 
+        let directOutputBuffers: [MTLBuffer]
         do {
             if config.validateInputs {
                 try executable.validateInputs(inputs)
             }
+            if !executable.memoryPlan.zeroInitRanges.isEmpty {
+                let base = unifiedBuffer.contents()
+                for r in executable.memoryPlan.zeroInitRanges {
+                    memset(base.advanced(by: r.offset), 0, r.length)
+                }
+            }
+            directOutputBuffers = try allocateDirectOutputBuffers()
         } catch {
             completion(.failure(error))
             return
@@ -903,6 +1046,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
                     opID,
                     encoder: encoder,
                     inputs: inputs,
+                    directOutputBuffers: directOutputBuffers,
                     kernelTimings: &kernelTimings
                 )
 
@@ -912,6 +1056,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
                 }
             }
         } catch {
+            encoder.endEncoding()
             completion(.failure(error))
             return
         }
@@ -927,7 +1072,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
             }
 
             do {
-                let outputs = try self.extractOutputs(inputs: inputs)
+                let outputs = try self.extractOutputs(inputs: inputs, directOutputBuffers: directOutputBuffers)
                 let executionTimeMs = Double(DispatchTime.now().uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000
 
                 self.statistics.executionCount += 1
@@ -979,6 +1124,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
         _ opID: OpID,
         encoder: MTLComputeCommandEncoder,
         inputs: [String: MTLBuffer],
+        directOutputBuffers: [MTLBuffer] = [],
         kernelTimings: inout [OpID: Double]?
     ) throws {
         guard let pipeline = executable.pipelines[opID] else {
@@ -1016,7 +1162,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
                 }
             default:
                 // Use setBuffer for all other sources
-                let (buffer, offset) = try resolveBinding(binding, inputs: inputs)
+                let (buffer, offset) = try resolveBinding(binding, inputs: inputs, directOutputBuffers: directOutputBuffers)
                 encoder.setBuffer(buffer, offset: offset, index: binding.index)
                 if debugDispatch {
                     let bufLen = buffer.length
@@ -1072,12 +1218,17 @@ public final class IntegratedExecutor: @unchecked Sendable {
     /// resolves to the base tensor's memory location with appropriate offset.
     private func resolveBinding(
         _ binding: BufferBinding,
-        inputs: [String: MTLBuffer]
+        inputs: [String: MTLBuffer],
+        directOutputBuffers: [MTLBuffer] = []
     ) throws -> (MTLBuffer, Int) {
         switch binding.source {
         case .input(let name):
             // Check if this input is actually a view of another tensor
             let (baseTensorID, viewOffset) = executable.resolveViewChain(name)
+
+            if let slot = directOutputSlotMap[baseTensorID], slot < directOutputBuffers.count {
+                return (directOutputBuffers[slot], binding.offset + viewOffset)
+            }
 
             // Try to get from inputs first (for direct inputs)
             if let buffer = inputs[baseTensorID] {
@@ -1093,6 +1244,11 @@ public final class IntegratedExecutor: @unchecked Sendable {
         case .output(let name):
             // Resolve view chain to get base tensor and offset
             let (baseTensorID, viewOffset) = executable.resolveViewChain(name)
+
+            // Direct output buffer (written straight to returned MTLBuffer)
+            if let slot = directOutputSlotMap[baseTensorID], slot < directOutputBuffers.count {
+                return (directOutputBuffers[slot], binding.offset + viewOffset)
+            }
 
             // Outputs come from the unified buffer
             // First try the base tensor's offset (for views)
@@ -1131,51 +1287,104 @@ public final class IntegratedExecutor: @unchecked Sendable {
         }
     }
 
-    /// Extracts output buffers from the unified buffer.
-    /// Handles views - if an output is a view, extracts from the base tensor location.
-    private func extractOutputs(inputs: [String: MTLBuffer]) throws -> [String: MTLBuffer] {
-        // Zero-copy handoff (default): allocate a FRESH owned buffer per output
-        // so the client can wrap it directly (no Data → new-buffer double-copy
-        // in buildOutputBuffers). Disabling reuse-pooling is the trade — fresh
-        // shared-buffer alloc is VM-backed and cheap vs the ~17 ms double-copy.
-        let zeroCopyOutputs = ProcessInfo.processInfo.environment["METALHLO_ZEROCOPY_OUTPUTS"] != "0"
+    /// Allocates per-execute direct output buffers (one per entry in `directOutputEntries`).
+    private func allocateDirectOutputBuffers() throws -> [MTLBuffer] {
+        guard !directOutputEntries.isEmpty else { return [] }
+        var buffers: [MTLBuffer] = []
+        buffers.reserveCapacity(directOutputEntries.count)
+        let pooled = !zeroCopyOutputs
+        for entry in directOutputEntries {
+            if pooled, let pool = outputBufferPool, let acquired = pool.acquire(entry.name) {
+                buffers.append(acquired)
+            } else {
+                guard let newBuf = device.makeBuffer(length: entry.byteSize, options: .storageModeShared) else {
+                    throw IntegratedExecutorError.bufferAllocationFailed(size: entry.byteSize)
+                }
+                if let dbg = config.debugLabel { newBuf.label = "\(dbg)_output_\(entry.name)" }
+                buffers.append(newBuf)
+            }
+        }
+        return buffers
+    }
 
-        // Resolve each output to a copy source (slab offset) or an in-place
-        // input passthrough. Read-only against the executable/memory plan, so it
-        // is safe to do per-output work concurrently below.
+    /// Extracts output buffers from the unified buffer (or returns direct output
+    /// buffers with zero host memcpy).
+    /// Handles views - if an output is a view, extracts from the base tensor location.
+    private func extractOutputs(
+        inputs: [String: MTLBuffer],
+        directOutputBuffers: [MTLBuffer] = []
+    ) throws -> [String: MTLBuffer] {
+        let zeroCopyOutputs = self.zeroCopyOutputs
+
+        // Fast path: every output is a direct output (common for single/multi-output
+        // inference graphs) — return them immediately with zero memcpy and zero
+        // extra array allocations.
+        if directOutputEntries.count == executable.outputSpecs.count && !directOutputEntries.isEmpty {
+            var outputs: [String: MTLBuffer] = [:]
+            outputs.reserveCapacity(directOutputEntries.count)
+            for (i, entry) in directOutputEntries.enumerated() {
+                outputs[entry.name] = directOutputBuffers[i]
+            }
+            return outputs
+        }
+
+        // Resolve each output to a direct buffer, a copy source (slab or
+        // direct-output view), or an in-place input passthrough.
         enum OutputPlan {
             case copy(srcOffset: Int, size: Int, label: String)
+            case copyFromBuffer(buffer: MTLBuffer, srcOffset: Int, size: Int, label: String)
             case passthrough(MTLBuffer)
         }
         let entries = Array(executable.outputSpecs)
         var plans: [OutputPlan?] = Array(repeating: nil, count: entries.count)
         for (i, entry) in entries.enumerated() {
             let (name, spec) = entry
+            if let slot = directOutputSlotMap[name], slot < directOutputBuffers.count {
+                plans[i] = .passthrough(directOutputBuffers[slot])
+                continue
+            }
             let (baseTensorID, viewOffset) = executable.resolveViewChain(name)
-            if let offset = executable.memoryPlan.tensorOffsets[baseTensorID] {
+            if let slot = directOutputSlotMap[baseTensorID], slot < directOutputBuffers.count {
+                // View of a direct output (e.g. reshape of another returned tensor)
+                plans[i] = .copyFromBuffer(
+                    buffer: directOutputBuffers[slot],
+                    srcOffset: viewOffset,
+                    size: spec.byteSize,
+                    label: name
+                )
+            } else if let offset = executable.memoryPlan.tensorOffsets[baseTensorID] {
                 plans[i] = .copy(srcOffset: offset + viewOffset, size: spec.byteSize, label: name)
             } else if let offset = executable.memoryPlan.tensorOffsets[name] {
                 plans[i] = .copy(srcOffset: offset, size: spec.byteSize, label: name)
             } else if let inputBuffer = inputs[name] {
                 // Output was written directly to input buffer (in-place).
                 plans[i] = .passthrough(inputBuffer)
+            } else if let inputBuffer = inputs[baseTensorID] {
+                // View of a function input
+                plans[i] = .copyFromBuffer(
+                    buffer: inputBuffer,
+                    srcOffset: viewOffset,
+                    size: spec.byteSize,
+                    label: name
+                )
             }
         }
 
-        // The 162-output handoff on a training step memcpy's ~130 MB out of the
-        // reused slab into fresh per-output buffers — the slab is memset+reused
-        // next step, so the copy can't be skipped without persistent output
-        // buffers. The copies are independent (disjoint destinations), and
-        // device.makeBuffer / memcpy are thread-safe, so run them concurrently.
-        // The pooled path (opt-in, METALHLO_ZEROCOPY_OUTPUTS=0) shares a
-        // non-thread-safe pool, so it stays serial.
         let unifiedPtr = unifiedBuffer.contents()
         let allocFailed = ManagedAtomicFlag()
 
-        // Resolves one output to its buffer. Pure per-index work (fresh alloc +
-        // memcpy, or in-place passthrough); returns the buffer so the caller
-        // writes it through a disjoint pointer slot — never mutates a shared
-        // Swift array from multiple threads.
+        func allocOutBuffer(size: Int, label: String, pooled: Bool) -> MTLBuffer? {
+            if pooled, let pool = outputBufferPool, let acquired = pool.acquire(label) {
+                return acquired
+            }
+            guard let newBuffer = device.makeBuffer(length: max(size, 1), options: .storageModeShared) else {
+                allocFailed.set()
+                return nil
+            }
+            if let dbg = config.debugLabel { newBuffer.label = "\(dbg)_output_\(label)" }
+            return newBuffer
+        }
+
         func materialize(_ i: Int, pooled: Bool) -> MTLBuffer? {
             switch plans[i] {
             case .none:
@@ -1183,18 +1392,20 @@ public final class IntegratedExecutor: @unchecked Sendable {
             case .passthrough(let buffer):
                 return buffer
             case .copy(let srcOffset, let size, let label):
-                let outputBuffer: MTLBuffer
-                if pooled, let pool = outputBufferPool, let acquired = pool.acquire(label) {
-                    outputBuffer = acquired
-                } else {
-                    guard let newBuffer = device.makeBuffer(length: size, options: .storageModeShared) else {
-                        allocFailed.set()
-                        return nil
-                    }
-                    if let dbg = config.debugLabel { newBuffer.label = "\(dbg)_output_\(label)" }
-                    outputBuffer = newBuffer
+                guard let outputBuffer = allocOutBuffer(size: size, label: label, pooled: pooled) else {
+                    return nil
                 }
-                memcpy(outputBuffer.contents(), unifiedPtr.advanced(by: srcOffset), size)
+                if size > 0 {
+                    memcpy(outputBuffer.contents(), unifiedPtr.advanced(by: srcOffset), size)
+                }
+                return outputBuffer
+            case .copyFromBuffer(let srcBuf, let srcOffset, let size, let label):
+                guard let outputBuffer = allocOutBuffer(size: size, label: label, pooled: pooled) else {
+                    return nil
+                }
+                if size > 0 {
+                    memcpy(outputBuffer.contents(), srcBuf.contents().advanced(by: srcOffset), size)
+                }
                 return outputBuffer
             }
         }

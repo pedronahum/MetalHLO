@@ -1592,7 +1592,30 @@ public final class MPSGraphCompiler {
         }
 
         // Reshape to expected output shape (removes the reduced dimensions)
-        return graph.reshape(reduced, shape: op.resultType.mpsShape, name: op.result)
+        var result = graph.reshape(reduced, shape: op.resultType.mpsShape, name: nil)
+
+        // StableHLO reduce semantics fold the user-supplied initial value
+        // (op.operands[1]) into every reduced slice.
+        if op.operands.count >= 2, let kind = op.attributes.reductionKind, kind != .mean {
+            let initVal = try getOperand(op.operands[1])
+            switch kind {
+            case .sum:
+                result = graph.addition(result, initVal, name: nil)
+            case .max, .or:
+                result = graph.maximum(result, initVal, name: nil)
+            case .min, .and:
+                result = graph.minimum(result, initVal, name: nil)
+            case .product:
+                result = graph.multiplication(result, initVal, name: nil)
+            case .mean, .logAddExp:
+                break
+            }
+            result = graph.reshape(result, shape: op.resultType.mpsShape, name: op.result)
+        } else {
+            result = graph.reshape(result, shape: op.resultType.mpsShape, name: op.result)
+        }
+
+        return result
     }
 
     private func compileCompare(_ op: HLOOperation) throws -> MPSGraphTensor {

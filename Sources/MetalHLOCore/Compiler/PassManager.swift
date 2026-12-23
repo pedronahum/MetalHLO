@@ -253,6 +253,11 @@ public final class PassManager: @unchecked Sendable {
 
         var currentFunction = module
         var currentAnalysis = analysis
+        // Defer pattern re-detection across Phases 1–2 (simplification &
+        // canonicalization) until a pattern-fusion pass actually runs, so
+        // earlier phases don't waste compile time re-scanning patterns on every
+        // edit while Phase 3 always sees fresh indices matching currentFunction.
+        var patternsDirty = false
 
         // Run passes in order
         // Set METALHLO_DEBUG_PASSES=1 to print one line per pass:
@@ -263,6 +268,17 @@ public final class PassManager: @unchecked Sendable {
 
         for registration in registeredPasses {
             guard isPassEnabled(registration.name) else { continue }
+
+            // Recompute patterns lazily right before any pattern-fusion pass if
+            // an earlier phase mutated the op list.
+            if patternsDirty && registration.phase == .patternFusion {
+                currentAnalysis = recomputeAnalysis(
+                    currentFunction,
+                    previous: currentAnalysis,
+                    invalidated: [.patterns]
+                )
+                patternsDirty = false
+            }
 
             let passStartTime = DispatchTime.now()
 
@@ -292,12 +308,18 @@ public final class PassManager: @unchecked Sendable {
             if result.changed {
                 currentFunction = result.function
 
-                // Recompute invalidated analysis
-                if !pass.invalidates.isEmpty {
+                // Recompute invalidated analysis (deferring `.patterns` until
+                // entering `.patternFusion` if we are in an earlier phase).
+                var toRecompute = pass.invalidates
+                if toRecompute.contains(.patterns) && registration.phase != .patternFusion {
+                    toRecompute.remove(.patterns)
+                    patternsDirty = true
+                }
+                if !toRecompute.isEmpty {
                     currentAnalysis = recomputeAnalysis(
                         currentFunction,
                         previous: currentAnalysis,
-                        invalidated: pass.invalidates
+                        invalidated: toRecompute
                     )
                 }
             }
@@ -471,13 +493,12 @@ public final class PassManager: @unchecked Sendable {
 /// Wrapper for constant folding (uses AlgebraicSimplifier).
 final class ConstantFoldingPass: OptimizationPass, @unchecked Sendable {
     let name = "constant-folding"
-    let invalidates: Set<AnalysisType> = [.shapes, .lifetimes]
+    let invalidates: Set<AnalysisType> = [.shapes, .dependencies, .lifetimes, .patterns]
 
     private let simplifier = AlgebraicSimplifier(maxIterations: 1)
 
     func run(on function: HLOFunction, analysis: AnalysisResults) -> PassResult {
-        let result = simplifier.simplify(function)
-        let changed = result.operations.count != function.operations.count
+        let (result, changed) = simplifier.simplifyWithChanged(function)
         return PassResult(function: result, changed: changed)
     }
 }
@@ -485,13 +506,12 @@ final class ConstantFoldingPass: OptimizationPass, @unchecked Sendable {
 /// Wrapper for algebraic simplifier.
 final class AlgebraicSimplifierPass: OptimizationPass, @unchecked Sendable {
     let name = "algebraic-simplifier"
-    let invalidates: Set<AnalysisType> = [.shapes, .lifetimes]
+    let invalidates: Set<AnalysisType> = [.shapes, .dependencies, .lifetimes, .patterns]
 
     private let simplifier = AlgebraicSimplifier(maxIterations: 10)
 
     func run(on function: HLOFunction, analysis: AnalysisResults) -> PassResult {
-        let result = simplifier.simplify(function)
-        let changed = result.operations.count != function.operations.count
+        let (result, changed) = simplifier.simplifyWithChanged(function)
         return PassResult(function: result, changed: changed)
     }
 }
@@ -881,8 +901,8 @@ final class NormFusionPass: OptimizationPass, @unchecked Sendable {
     let invalidates: Set<AnalysisType> = [.lifetimes, .patterns]
 
     func run(on function: HLOFunction, analysis: AnalysisResults) -> PassResult {
-        // Opt-in while the fused-layernorm executor path is being built.
-        guard ProcessInfo.processInfo.environment["METALHLO_FUSE_LAYERNORM"] == "1" else {
+        // Default ON at O2+. Set METALHLO_FUSE_LAYERNORM=0 to opt out for debugging.
+        guard ProcessInfo.processInfo.environment["METALHLO_FUSE_LAYERNORM"] != "0" else {
             return .unchanged(function)
         }
         let normPatterns = analysis.patterns.filter { $0.type == .layerNorm || $0.type == .rmsNorm }
@@ -925,8 +945,8 @@ final class NormFusionPass: OptimizationPass, @unchecked Sendable {
                   let beta = pattern.metadata.betaTensor else { continue }
             let operands: [TensorID] = [input, gamma, beta]
 
-            if ProcessInfo.processInfo.environment["METALHLO_FUSE_LAYERNORM"] == "1" {
-                FileHandle.standardError.write("[ln-fuse] rootIdx=\(rootIdx) rootKind=\(rootOp.kind) rootResult=\(rootOp.result) rootShape=\(rootOp.resultType.shape) input=\(input) gamma=\(gamma) beta=\(beta)\n".data(using: .utf8)!)
+            if ProcessInfo.processInfo.environment["METALHLO_DEBUG_LAYERNORM"] == "1" {
+                FileHandle.standardError.write("[ln-fuse] rootIdx=\(rootIdx) rootKind=\(rootOp.kind) rootResult=\(rootOp.result) rootShape=\(rootOp.resultType.shape) input=\(input) gamma=\(gamma) beta=\(beta) eps=\(pattern.metadata.epsilon ?? 1e-5)\n".data(using: .utf8)!)
             }
 
             // Get epsilon from metadata or use default
@@ -1240,19 +1260,25 @@ final class SoftmaxFusionPass: OptimizationPass, @unchecked Sendable {
     let invalidates: Set<AnalysisType> = [.lifetimes, .patterns]
 
     func run(on function: HLOFunction, analysis: AnalysisResults) -> PassResult {
+        guard ProcessInfo.processInfo.environment["METALHLO_FUSE_SOFTMAX"] != "0" else {
+            return .unchanged(function)
+        }
         let softmaxPatterns = analysis.patterns.filter { $0.type == .softmax }
         if softmaxPatterns.isEmpty {
             return .unchanged(function)
         }
 
         var newOperations = function.operations
-        var opsToRemove = Set<Int>()
         var changed = false
 
         for pattern in softmaxPatterns {
             let rootIdx = pattern.rootIndex
             guard rootIdx < function.operations.count else { continue }
             let rootOp = function.operations[rootIdx]
+            guard rootOp.kind == .divide else { continue }
+            guard rootOp.resultType.elementType == .float32
+                || rootOp.resultType.elementType == .float16
+                || rootOp.resultType.elementType == .bfloat16 else { continue }
 
             // The softmax input is the first operand of the subtract — find
             // the subtract op in the pattern and pull its operand[0].
@@ -1280,20 +1306,9 @@ final class SoftmaxFusionPass: OptimizationPass, @unchecked Sendable {
                 attributes: attrs
             )
 
+            // Replace only the root divide; final-dce cleans up dead
+            // intermediates safely without risking stale index deletion.
             newOperations[rootIdx] = fusedOp
-
-            // Mark intermediate ops for removal if they have no external uses.
-            let patternIndexSet = Set(pattern.operationIndices)
-            for idx in pattern.operationIndices where idx != rootIdx {
-                let result = function.operations[idx].result
-                let hasExternalUse = function.operations.enumerated().contains { (i, otherOp) in
-                    !patternIndexSet.contains(i) && otherOp.operands.contains(result)
-                }
-                let isReturnValue = function.returnValues.contains(result)
-                if !hasExternalUse && !isReturnValue {
-                    opsToRemove.insert(idx)
-                }
-            }
             changed = true
         }
 
@@ -1301,15 +1316,11 @@ final class SoftmaxFusionPass: OptimizationPass, @unchecked Sendable {
             return .unchanged(function)
         }
 
-        let filteredOps = newOperations.enumerated()
-            .filter { !opsToRemove.contains($0.offset) }
-            .map { $0.element }
-
         let newFunction = HLOFunction(
             name: function.name,
             inputs: function.inputs,
             outputTypes: function.outputTypes,
-            operations: filteredOps,
+            operations: newOperations,
             returnValues: function.returnValues
         )
 
@@ -1317,7 +1328,6 @@ final class SoftmaxFusionPass: OptimizationPass, @unchecked Sendable {
             function: newFunction,
             changed: true,
             stats: [
-                "operationsRemoved": opsToRemove.count,
                 "operationsFused": softmaxPatterns.count
             ]
         )
@@ -1440,16 +1450,18 @@ final class MatMulBiasActFusionPass: OptimizationPass, @unchecked Sendable {
     let invalidates: Set<AnalysisType> = [.lifetimes, .patterns]
 
     func run(on function: HLOFunction, analysis: AnalysisResults) -> PassResult {
+        guard ProcessInfo.processInfo.environment["METALHLO_FUSE_MATMUL_EPILOGUE"] != "0" else {
+            return .unchanged(function)
+        }
         let patterns = analysis.patterns.filter { $0.type == .matmulBiasActivation }
         if patterns.isEmpty {
             return .unchanged(function)
         }
 
         var newOperations = function.operations
-        var opsToRemove = Set<Int>()
         var changed = false
 
-        // Build op index map
+        // Build op index map by result SSA name
         var opByResult: [TensorID: (op: HLOOperation, index: Int)] = [:]
         for (index, op) in function.operations.enumerated() {
             opByResult[op.result] = (op, index)
@@ -1458,63 +1470,66 @@ final class MatMulBiasActFusionPass: OptimizationPass, @unchecked Sendable {
         for pattern in patterns {
             guard !pattern.operationIndices.isEmpty else { continue }
 
-            let rootIdx = pattern.rootIndex
-            guard rootIdx < function.operations.count else { continue }
+            let rootIdx: Int
+            let rootOp: HLOOperation
+            if let rootName = pattern.metadata.outputTensor, let found = opByResult[rootName] {
+                rootIdx = found.index
+                rootOp = found.op
+            } else if pattern.rootIndex < function.operations.count {
+                rootIdx = pattern.rootIndex
+                rootOp = function.operations[rootIdx]
+            } else {
+                continue
+            }
 
-            let rootOp = function.operations[rootIdx]
-
-            // Find the matmul operation (first in pattern typically)
+            // Find the matmul operation in the pattern
             var matmulOp: HLOOperation?
-            var matmulIdx: Int?
-            for idx in pattern.operationIndices {
+            for idx in pattern.operationIndices where idx < function.operations.count {
                 let op = function.operations[idx]
                 if op.kind == .dot || op.kind == .dotGeneral {
                     matmulOp = op
-                    matmulIdx = idx
                     break
                 }
             }
 
             guard let matmul = matmulOp, matmul.operands.count >= 2 else { continue }
 
-            let x = matmul.operands[0]  // input
-            let w = matmul.operands[1]  // weight
+            let x = matmul.operands[0]  // input [M, K]
+            let w = matmul.operands[1]  // weight [K, N]
 
-            // Find bias from add operation
-            var bias: TensorID?
-            for idx in pattern.operationIndices {
-                let op = function.operations[idx]
-                if op.kind == .add && op.operands.count >= 2 {
-                    // The non-matmul operand is likely the bias
-                    if let defOp = opByResult[op.operands[0]], defOp.op.kind == .dot || defOp.op.kind == .dotGeneral {
-                        bias = op.operands[1]
-                    } else if let defOp = opByResult[op.operands[1]], defOp.op.kind == .dot || defOp.op.kind == .dotGeneral {
-                        bias = op.operands[0]
+            // Use the unwrapped 1D bias tensor from pattern metadata (falls back
+            // to inspecting the add op if metadata.inputTensor wasn't populated).
+            var bias: TensorID? = pattern.metadata.inputTensor
+            if bias == nil {
+                for idx in pattern.operationIndices where idx < function.operations.count {
+                    let op = function.operations[idx]
+                    if op.kind == .add && op.operands.count >= 2 {
+                        if let defOp = opByResult[op.operands[0]], defOp.op.kind == .dot || defOp.op.kind == .dotGeneral {
+                            bias = op.operands[1]
+                        } else if let defOp = opByResult[op.operands[1]], defOp.op.kind == .dot || defOp.op.kind == .dotGeneral {
+                            bias = op.operands[0]
+                        }
+                        break
                     }
-                    break
                 }
             }
 
             guard let biasId = bias else { continue }
 
-            // Get activation type from metadata
             let activation = pattern.metadata.activation ?? "none"
 
-            // Build backend config
             let configDict: [String: Any] = [
                 "activation": activation,
-                "trans_a": false,
-                "trans_b": false
+                "trans_a": matmul.attributes.lhsTranspose ?? false,
+                "trans_b": matmul.attributes.rhsTranspose ?? false
             ]
             let backendConfig = (try? JSONSerialization.data(withJSONObject: configDict))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
 
-            // Create custom_call attributes
             var attrs = HLOAttributes()
             attrs.callTargetName = FusedMatMulBiasActivationHandler.targetName
             attrs.backendConfig = backendConfig
 
-            // Create the fused operation
             let fusedOp = HLOOperation(
                 result: rootOp.result,
                 kind: .customCall,
@@ -1523,23 +1538,8 @@ final class MatMulBiasActFusionPass: OptimizationPass, @unchecked Sendable {
                 attributes: attrs
             )
 
-            // Replace the root operation
+            // Replace only the root op; final-dce cleanly removes dead intermediates.
             newOperations[rootIdx] = fusedOp
-
-            // Mark intermediate operations for removal, but only if their results
-            // aren't used by operations outside the pattern
-            let patternIndexSet = Set(pattern.operationIndices)
-            for idx in pattern.operationIndices where idx != rootIdx {
-                let result = function.operations[idx].result
-                let hasExternalUse = function.operations.enumerated().contains { (i, otherOp) in
-                    !patternIndexSet.contains(i) && otherOp.operands.contains(result)
-                }
-                // Also check return values
-                let isReturnValue = function.returnValues.contains(result)
-                if !hasExternalUse && !isReturnValue {
-                    opsToRemove.insert(idx)
-                }
-            }
             changed = true
         }
 
@@ -1547,16 +1547,11 @@ final class MatMulBiasActFusionPass: OptimizationPass, @unchecked Sendable {
             return .unchanged(function)
         }
 
-        // Filter out removed operations
-        let filteredOps = newOperations.enumerated()
-            .filter { !opsToRemove.contains($0.offset) }
-            .map { $0.element }
-
         let newFunction = HLOFunction(
             name: function.name,
             inputs: function.inputs,
             outputTypes: function.outputTypes,
-            operations: filteredOps,
+            operations: newOperations,
             returnValues: function.returnValues
         )
 
@@ -1564,7 +1559,6 @@ final class MatMulBiasActFusionPass: OptimizationPass, @unchecked Sendable {
             function: newFunction,
             changed: true,
             stats: [
-                "operationsRemoved": opsToRemove.count,
                 "operationsFused": patterns.count
             ]
         )

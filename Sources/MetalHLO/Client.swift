@@ -31,6 +31,10 @@ public final class Client: @unchecked Sendable {
 
     private let executor: MetalExecutor
 
+    /// Shared compilation cache persisted across `compile(_:config:)` calls on
+    /// this client so repeated compilations reuse compiled pipelines & executables.
+    private let compilerCache = SharedCompilationCache()
+
     /// The underlying Metal device.
     public var device: MTLDevice {
         executor.device
@@ -270,8 +274,12 @@ public final class Client: @unchecked Sendable {
             passManagerConfig: passManagerConfig
         )
 
-        // Create compiler with the configuration
-        let compiler = MetalHLOCompiler(device: device, config: compilerConfig)
+        // Create compiler sharing this client's persistent pipeline & executable cache
+        let compiler = MetalHLOCompiler(
+            device: device,
+            config: compilerConfig,
+            sharedCache: compilerCache
+        )
 
         // Compile through the full optimization pipeline
         let compiled: CompiledExecutable

@@ -76,12 +76,15 @@ public final class AlgebraicSimplifier: @unchecked Sendable {
             SubtractSelfRule(),
             DivideSelfRule(),
 
-            // Inverse rules
+            // Inverse & strength-reduction rules
             NegNegRule(),
             ExpLogRule(),
             LogExpRule(),
+            PowerSpecialCaseRule(),
+            ReciprocalSqrtRule(),
 
             // Constant folding
+            BroadcastConstantRule(),
             BinaryConstantFoldingRule(),
             UnaryConstantFoldingRule(),
 
@@ -98,21 +101,30 @@ public final class AlgebraicSimplifier: @unchecked Sendable {
     /// - Parameter function: The function to simplify.
     /// - Returns: The simplified function.
     public func simplify(_ function: HLOFunction) -> HLOFunction {
+        return simplifyWithChanged(function).function
+    }
+
+    /// Simplifies a function and reports whether any rule modified the IR.
+    /// Important because equal-op-count rewrites (e.g. `x * 0 -> const 0`,
+    /// constant folding, `reshape(reshape)`) preserve `operations.count`.
+    public func simplifyWithChanged(_ function: HLOFunction) -> (function: HLOFunction, changed: Bool) {
         var current = function
         var iteration = 0
+        var anyChanged = false
 
         while iteration < maxIterations {
             iteration += 1
 
             if let simplified = runSimplificationPass(on: current) {
                 current = simplified
+                anyChanged = true
             } else {
                 // No changes - convergence reached
                 break
             }
         }
 
-        return current
+        return (current, anyChanged)
     }
 
     /// Runs a single simplification pass over the function.
@@ -520,6 +532,131 @@ public struct LogExpRule: SimplificationRule {
         }
 
         return nil
+    }
+}
+
+/// Helper: resolves a scalar/splat constant value through optional `broadcast_in_dim`.
+private func extractScalarThroughBroadcast(
+    _ tid: String,
+    definingOps: [String: (op: HLOOperation, index: Int)]
+) -> Double? {
+    var cur = tid
+    for _ in 0..<3 {
+        guard let def = definingOps[cur]?.op else { return nil }
+        if def.kind == .constant, let cv = def.attributes.constantValue {
+            return getScalarValue(cv)
+        }
+        if def.kind == .broadcastInDim, let first = def.operands.first {
+            cur = first
+        } else {
+            return nil
+        }
+    }
+    return nil
+}
+
+/// Rule: strength-reduce common power exponents:
+///   pow(x, 2.0)  -> multiply(x, x)
+///   pow(x, 0.5)  -> sqrt(x)
+///   pow(x, -0.5) -> rsqrt(x)
+///   pow(x, 1.0)  -> x
+///   pow(x, 0.0)  -> 1.0
+public struct PowerSpecialCaseRule: SimplificationRule {
+    public let name = "power_special_case"
+
+    public init() {}
+
+    public func simplify(
+        _ op: HLOOperation,
+        definingOps: [String: (op: HLOOperation, index: Int)],
+        function: HLOFunction
+    ) -> SimplificationResult? {
+        guard op.kind == .power, op.operands.count == 2 else { return nil }
+        guard op.resultType.elementType.isFloatingPoint else { return nil }
+        guard let expVal = extractScalarThroughBroadcast(op.operands[1], definingOps: definingOps) else {
+            return nil
+        }
+        let x = op.operands[0]
+        if expVal == 2.0 {
+            return .replaceWith(HLOOperation(
+                result: op.result,
+                kind: .multiply,
+                operands: [x, x],
+                resultType: op.resultType
+            ))
+        } else if expVal == 0.5 {
+            return .replaceWith(HLOOperation(
+                result: op.result,
+                kind: .sqrt,
+                operands: [x],
+                resultType: op.resultType
+            ))
+        } else if expVal == -0.5 {
+            return .replaceWith(HLOOperation(
+                result: op.result,
+                kind: .rsqrt,
+                operands: [x],
+                resultType: op.resultType
+            ))
+        } else if expVal == 1.0 {
+            return .replaceWithOperand(x)
+        } else if expVal == 0.0 {
+            return .replaceWithConstant(.splat(1.0, op.resultType), op.resultType)
+        }
+        return nil
+    }
+}
+
+/// Rule: divide(1.0, sqrt(x)) -> rsqrt(x)
+public struct ReciprocalSqrtRule: SimplificationRule {
+    public let name = "reciprocal_sqrt"
+
+    public init() {}
+
+    public func simplify(
+        _ op: HLOOperation,
+        definingOps: [String: (op: HLOOperation, index: Int)],
+        function: HLOFunction
+    ) -> SimplificationResult? {
+        guard op.kind == .divide, op.operands.count == 2 else { return nil }
+        guard op.resultType.elementType.isFloatingPoint else { return nil }
+        guard extractScalarThroughBroadcast(op.operands[0], definingOps: definingOps) == 1.0 else {
+            return nil
+        }
+        guard let denomOp = definingOps[op.operands[1]]?.op,
+              denomOp.kind == .sqrt,
+              denomOp.operands.count == 1 else { return nil }
+        return .replaceWith(HLOOperation(
+            result: op.result,
+            kind: .rsqrt,
+            operands: [denomOp.operands[0]],
+            resultType: op.resultType
+        ))
+    }
+}
+
+/// Rule: broadcast_in_dim(scalar_or_splat_const) -> splat constant (for small shapes)
+/// Enables downstream constant folding / identity rules (x*0, x*1, c1+c2) without
+/// bloating large constant buffers.
+public struct BroadcastConstantRule: SimplificationRule {
+    public let name = "broadcast_constant"
+
+    public init() {}
+
+    public func simplify(
+        _ op: HLOOperation,
+        definingOps: [String: (op: HLOOperation, index: Int)],
+        function: HLOFunction
+    ) -> SimplificationResult? {
+        guard op.kind == .broadcastInDim, op.operands.count == 1 else { return nil }
+        // Only materialize small splat constants (<= 256 elements) to avoid
+        // inflating large broadcast buffers.
+        guard op.resultType.count > 0 && op.resultType.count <= 256 else { return nil }
+        guard let inOp = definingOps[op.operands[0]]?.op,
+              inOp.kind == .constant,
+              let cv = inOp.attributes.constantValue,
+              let scalar = getScalarValue(cv) else { return nil }
+        return .replaceWithConstant(.splat(scalar, op.resultType), op.resultType)
     }
 }
 

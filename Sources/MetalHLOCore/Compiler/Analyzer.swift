@@ -580,10 +580,27 @@ public final class Analyzer: @unchecked Sendable {
                   (mx.op.attributes.reductionKind ?? .max) == .max,
                   mx.op.operands.first == subDef.op.operands[0] else { continue }
 
-            // Both reduces should agree on the axis.
-            let maxAxis = mx.op.attributes.dimensions?.first
-            let sumAxis = sum.op.attributes.dimensions?.first
-            guard let axis = maxAxis, axis == sumAxis else { continue }
+            // Both reduces should agree on a single reduction axis and use standard
+            // identity init values (-inf for max, 0.0 for sum).
+            let maxDims = mx.op.attributes.dimensions ?? []
+            let sumDims = sum.op.attributes.dimensions ?? []
+            guard maxDims.count == 1, sumDims.count == 1,
+                  let axis = maxDims.first, axis == sumDims.first else { continue }
+
+            func extractScalarDouble(_ tid: TensorID) -> Double? {
+                guard let cv = definingOps[tid]?.op.attributes.constantValue else { return nil }
+                switch cv {
+                case .scalar(let v), .splat(let v, _): return v
+                case .dense(let vs, _) where vs.count == 1: return vs[0]
+                default: return nil
+                }
+            }
+            if mx.op.operands.count >= 2, let initMax = extractScalarDouble(mx.op.operands[1]) {
+                guard initMax == -.infinity || initMax <= -1e30 else { continue }
+            }
+            if sum.op.operands.count >= 2, let initSum = extractScalarDouble(sum.op.operands[1]) {
+                guard initSum == 0.0 else { continue }
+            }
 
             var indices = [mx.index]
             if let mbc = maxBroadcastDef { indices.append(mbc.index) }
@@ -880,8 +897,74 @@ public final class Analyzer: @unchecked Sendable {
                 // the subtract's first operand. (RMSNorm has no subtract; skip
                 // here — the fused LayerNorm kernel needs the affine tail.)
                 guard let xDef = definingOps[xOperand],
-                      xDef.op.kind == .subtract, !xDef.op.operands.isEmpty else { continue }
+                      xDef.op.kind == .subtract, xDef.op.operands.count == 2 else { continue }
                 let inputTensor = xDef.op.operands[0]
+                guard let inShape = shapes[inputTensor], inShape.count >= 1 else { continue }
+                let lastAxis = inShape.count - 1
+
+                // Confirm that BOTH the mean reduce (feeding subtract[1]) and the
+                // variance reduce (feeding rsqrt) reduce strictly over the last axis
+                // (distinguishes LayerNorm from BatchNorm [0,1,2] or non-last-axis norm).
+                func reachesLastAxisReduce(from tid: TensorID) -> Bool {
+                    var stack = [tid]
+                    var visited = Set<TensorID>()
+                    var hops = 0
+                    var sawReduce = false
+                    while let cur = stack.popLast(), hops < 14 {
+                        if !visited.insert(cur).inserted { continue }
+                        hops += 1
+                        guard let def = definingOps[cur] else { continue }
+                        if def.op.kind == .reduce {
+                            guard def.op.attributes.dimensions == [lastAxis] else { return false }
+                            sawReduce = true
+                            continue
+                        }
+                        switch def.op.kind {
+                        case .add, .subtract, .multiply, .divide,
+                             .broadcastInDim, .convert, .reshape,
+                             .maximum, .minimum:
+                            stack.append(contentsOf: def.op.operands)
+                        default:
+                            break
+                        }
+                    }
+                    return sawReduce
+                }
+                guard reachesLastAxisReduce(from: xDef.op.operands[1]),
+                      reachesLastAxisReduce(from: rsqrtDef.op.operands[0]) else { continue }
+
+                // Extract actual epsilon constant from `add(var, eps)` / `maximum(var, eps)`
+                // feeding rsqrt instead of hardcoding 1e-5.
+                func extractScalarConst(_ tid: TensorID) -> Double? {
+                    var cur = tid
+                    for _ in 0..<4 {
+                        guard let def = definingOps[cur] else { return nil }
+                        if def.op.kind == .constant, let cv = def.op.attributes.constantValue {
+                            switch cv {
+                            case .scalar(let v), .splat(let v, _): return v
+                            case .dense(let vs, _) where vs.count == 1: return vs[0]
+                            default: return nil
+                            }
+                        }
+                        if (def.op.kind == .broadcastInDim || def.op.kind == .reshape),
+                           let first = def.op.operands.first {
+                            cur = first
+                        } else {
+                            return nil
+                        }
+                    }
+                    return nil
+                }
+                var detectedEps: Double = 1e-5
+                if let varEpsDef = definingOps[rsqrtDef.op.operands[0]],
+                   (varEpsDef.op.kind == .add || varEpsDef.op.kind == .maximum),
+                   varEpsDef.op.operands.count == 2 {
+                    if let e = extractScalarConst(varEpsDef.op.operands[1]), e > 0, e < 1.0 {
+                        detectedEps = e
+                    } else if let e = extractScalarConst(varEpsDef.op.operands[0]), e > 0, e < 1.0 {
+                        detectedEps = e
+                    }
+                }
 
                 // Unwrap broadcast/reshape down to the underlying param tensor.
                 func unwrap(_ tid: TensorID) -> TensorID {
@@ -894,23 +977,42 @@ public final class Analyzer: @unchecked Sendable {
                     return cur
                 }
 
-                // gamma = the non-rsqrt operand of the scale multiply
-                // (scale = multiply(broadcast(rsqrt), broadcast(gamma))).
+                // Pattern A (JAX gamma-folded):
+                //   normalize = multiply(centered, multiply(bc(rsqrt), bc(gamma)))
+                //   root      = add(normalize, bc(beta))
+                // Pattern B (standard unfused):
+                //   normalize = multiply(centered, bc(rsqrt))
+                //   scaled    = multiply(normalize, bc(gamma))
+                //   root      = add(scaled, bc(beta))
                 var gammaTensor: TensorID?
+                var affineInputResult = op.result
+                var searchStartIdx = index
                 if let sd = definingOps[scaleOperand], sd.op.kind == .multiply,
                    sd.op.operands.count == 2 {
                     let a = sd.op.operands[0], b = sd.op.operands[1]
                     if rsqrtThrough(a) != nil { gammaTensor = unwrap(b) }
                     else if rsqrtThrough(b) != nil { gammaTensor = unwrap(a) }
+                } else {
+                    // Pattern B: look for consumer `scaled = multiply(op.result, bc(gamma))`
+                    for (i, c) in function.operations.enumerated()
+                    where i > index && c.kind == .multiply && c.operands.count == 2 && c.operands.contains(op.result) {
+                        for o in c.operands where o != op.result {
+                            gammaTensor = unwrap(o)
+                            break
+                        }
+                        affineInputResult = c.result
+                        searchStartIdx = i
+                        break
+                    }
                 }
 
-                // Affine tail: add(normalize, broadcast(beta)) → beta + root.
-                var rootIdx = index
+                // Affine tail: add(affineInputResult, broadcast(beta)) → beta + root.
+                var rootIdx = searchStartIdx
                 var betaTensor: TensorID?
                 for (i, c) in function.operations.enumerated()
-                where i > index && c.kind == .add && c.operands.contains(op.result) {
+                where i > searchStartIdx && c.kind == .add && c.operands.contains(affineInputResult) {
                     rootIdx = i
-                    for o in c.operands where o != op.result { betaTensor = unwrap(o); break }
+                    for o in c.operands where o != affineInputResult { betaTensor = unwrap(o); break }
                     break
                 }
                 guard let gammaTensor, let betaTensor else { continue }
@@ -920,21 +1022,20 @@ public final class Analyzer: @unchecked Sendable {
                 // Rejects mis-rooted / false-positive matches whose custom_call
                 // would claim a wrong result shape (→ invalid dispatch / crash).
                 let rootShape = shapes[function.operations[rootIdx].result]
-                let inShape = shapes[inputTensor]
                 let gShape = shapes[gammaTensor]
                 let bShape = shapes[betaTensor]
-                guard let inShape, let rootShape, rootShape == inShape,
+                guard let rootShape, rootShape == inShape,
                       let hidden = inShape.last,
                       gShape?.reduce(1, *) == hidden, bShape?.reduce(1, *) == hidden
                 else { continue }
 
                 var metadata = PatternMetadata()
-                metadata.epsilon = 1e-5
+                metadata.epsilon = Float(detectedEps)
                 metadata.inputTensor = inputTensor
                 metadata.gammaTensor = gammaTensor
                 metadata.betaTensor = betaTensor
                 metadata.outputTensor = function.operations[rootIdx].result
-                if let shape = shapes[inputTensor] { metadata.hiddenDim = shape.last }
+                metadata.hiddenDim = hidden
 
                 // operationIndices empty on purpose: NormFusionPass only
                 // REPLACES the root (betaAdd) with the fused custom_call.
@@ -1802,9 +1903,11 @@ public final class Analyzer: @unchecked Sendable {
         return patterns
     }
 
-    /// Detects matmul + bias + activation patterns.
+    /// Detects matmul + 1D bias + optional activation patterns eligible for
+    /// fused register-level epilogue execution (Metal 4 MPP cooperative tensor).
     private func detectMatMulBiasActPatterns(_ function: HLOFunction, definingOps: [TensorID: (op: HLOOperation, index: Int)]) -> [DetectedPattern] {
         var patterns: [DetectedPattern] = []
+        var claimed = Set<Int>()
 
         // Build use count map: how many operations use each result
         var useCount: [TensorID: Int] = [:]
@@ -1813,64 +1916,220 @@ public final class Analyzer: @unchecked Sendable {
                 useCount[operand, default: 0] += 1
             }
         }
-        // Also count return value uses
         for retVal in function.returnValues {
             useCount[retVal, default: 0] += 1
         }
 
-        for (index, op) in function.operations.enumerated() {
-            // Look for activation(matmul + bias) or activation(matmul)
-            let isActivation = op.kind == .tanh || op.kind == .logistic ||
-                              (op.kind == .customCall &&
-                               (op.attributes.callTargetName?.contains("relu") == true ||
-                                op.attributes.callTargetName?.contains("gelu") == true))
-
-            if isActivation {
-                guard let inputDef = definingOps[op.operands[0]] else { continue }
-
-                // Check for add (bias)
-                if inputDef.op.kind == .add {
-                    guard let matmulDef = definingOps[inputDef.op.operands[0]],
-                          matmulDef.op.kind == .dot || matmulDef.op.kind == .dotGeneral else { continue }
-
-                    // Safety: don't match if intermediate results are used outside the pattern.
-                    // E.g., in SiLU (x * sigmoid(x)), the add result %h1_bias is used by both
-                    // the logistic AND the multiply. Fusing dot+add+logistic would leave the
-                    // multiply with a dangling reference to %h1_bias.
-                    let intermediateIndices = [matmulDef.index, inputDef.index]
-                    let hasExternalUses = intermediateIndices.contains { idx in
-                        let result = function.operations[idx].result
-                        // Count how many pattern ops use this result
-                        let patternIndices = Set([matmulDef.index, inputDef.index, index])
-                        let usesInPattern = function.operations.enumerated().filter { (i, otherOp) in
-                            patternIndices.contains(i) && otherOp.operands.contains(result)
-                        }.count
-                        let totalUses = useCount[result] ?? 0
-                        return totalUses > usesInPattern
+        func isZeroScalarOrSplat(_ tid: TensorID) -> Bool {
+            var cur = tid
+            for _ in 0..<3 {
+                guard let def = definingOps[cur] else { return false }
+                if def.op.kind == .constant, let cv = def.op.attributes.constantValue {
+                    switch cv {
+                    case .scalar(let v), .splat(let v, _): return v == 0.0
+                    case .dense(let vs, _): return !vs.isEmpty && vs.allSatisfy { $0 == 0.0 }
+                    default: return false
                     }
-                    if hasExternalUses { continue }
+                }
+                if (def.op.kind == .broadcastInDim || def.op.kind == .reshape),
+                   let first = def.op.operands.first {
+                    cur = first
+                } else {
+                    return false
+                }
+            }
+            return false
+        }
 
+        // Helper: check if `tid` is an eligible 2D fp32 matmul + 1D [N] bias add.
+        // Returns (matmulIdx, addIdx, bias1D, biasBcastIdx?) if valid.
+        func matchMatMulBias(_ addTID: TensorID, expectedAddUses: Int) -> (matmulIdx: Int, addIdx: Int, bias1D: TensorID, bcastIdx: Int?)? {
+            guard let addDef = definingOps[addTID],
+                  addDef.op.kind == .add,
+                  addDef.op.operands.count == 2,
+                  !claimed.contains(addDef.index) else { return nil }
+            guard (useCount[addDef.op.result] ?? 0) == expectedAddUses else { return nil }
+
+            // Either operand may be the matmul; the other is broadcast(bias_1d)
+            let pair: ((op: HLOOperation, index: Int), TensorID)? = {
+                if let d0 = definingOps[addDef.op.operands[0]],
+                   (d0.op.kind == .dot || d0.op.kind == .dotGeneral) {
+                    return (d0, addDef.op.operands[1])
+                }
+                if let d1 = definingOps[addDef.op.operands[1]],
+                   (d1.op.kind == .dot || d1.op.kind == .dotGeneral) {
+                    return (d1, addDef.op.operands[0])
+                }
+                return nil
+            }()
+            guard let (mmDef, otherOperand) = pair,
+                  !claimed.contains(mmDef.index),
+                  (useCount[mmDef.op.result] ?? 0) == 1 else { return nil }
+
+            // Eligibility for Metal 4 MPP cooperative tensor epilogue:
+            // 2D fp32 standard matmul (no batching, contracting [1]x[0], no transpose),
+            // M >= 32, N >= 32, K >= 32 && K % 16 == 0.
+            let mmOp = mmDef.op
+            guard mmOp.operands.count == 2,
+                  mmOp.resultType.elementType == .float32,
+                  mmOp.resultType.shape.count == 2 else { return nil }
+            let M = mmOp.resultType.shape[0]
+            let N = mmOp.resultType.shape[1]
+            guard M >= 32, N >= 32 else { return nil }
+            if mmOp.kind == .dotGeneral {
+                if let dn = mmOp.attributes.dotDimensionNumbers {
+                    guard dn.lhsBatchingDimensions.isEmpty,
+                          dn.rhsBatchingDimensions.isEmpty,
+                          dn.lhsContractingDimensions == [1],
+                          dn.rhsContractingDimensions == [0] else { return nil }
+                }
+                guard !(mmOp.attributes.lhsTranspose ?? false),
+                      !(mmOp.attributes.rhsTranspose ?? false) else { return nil }
+            }
+            // Look up LHS/RHS shapes to verify K % 16 == 0 && K >= 32
+            func shapeOf(_ tid: TensorID) -> [Int]? {
+                if let d = definingOps[tid] { return d.op.resultType.shape }
+                return function.inputs.first(where: { $0.name == tid })?.type.shape
+            }
+            func elemTypeOf(_ tid: TensorID) -> ElementType? {
+                if let d = definingOps[tid] { return d.op.resultType.elementType }
+                return function.inputs.first(where: { $0.name == tid })?.type.elementType
+            }
+            guard let lhsShape = shapeOf(mmOp.operands[0]),
+                  let rhsShape = shapeOf(mmOp.operands[1]),
+                  lhsShape.count == 2, rhsShape.count == 2,
+                  elemTypeOf(mmOp.operands[0]) == .float32,
+                  elemTypeOf(mmOp.operands[1]) == .float32 else { return nil }
+            let K = lhsShape[1]
+            guard K == rhsShape[0], K >= 32, K % 16 == 0 else { return nil }
+
+            // Unwrap bias: must be broadcast_in_dim(bias_1d[N], dims=[1]) -> [M, N]
+            guard let bcastDef = definingOps[otherOperand],
+                  bcastDef.op.kind == .broadcastInDim,
+                  bcastDef.op.operands.count == 1,
+                  bcastDef.op.attributes.dimensions == [1] else { return nil }
+            let bias1D = bcastDef.op.operands[0]
+            guard let biasShape = shapeOf(bias1D),
+                  biasShape == [N],
+                  elemTypeOf(bias1D) == .float32 else { return nil }
+
+            return (mmDef.index, addDef.index, bias1D, bcastDef.index)
+        }
+
+        // Pass 1: Match MatMul + Bias + Activation (larger patterns first)
+        for (index, op) in function.operations.enumerated() {
+            guard !claimed.contains(index) else { continue }
+
+            // Variant A: ReLU via maximum(add, 0) or maximum(0, add)
+            if op.kind == .maximum, op.operands.count == 2 {
+                let candidateAdd: TensorID?
+                if isZeroScalarOrSplat(op.operands[1]) {
+                    candidateAdd = op.operands[0]
+                } else if isZeroScalarOrSplat(op.operands[0]) {
+                    candidateAdd = op.operands[1]
+                } else {
+                    candidateAdd = nil
+                }
+                if let addTID = candidateAdd,
+                   let m = matchMatMulBias(addTID, expectedAddUses: 1) {
+                    var indices = [m.matmulIdx, m.addIdx, index]
+                    if let bi = m.bcastIdx { indices.append(bi) }
+                    var meta = PatternMetadata()
+                    meta.activation = "relu"
+                    meta.inputTensor = m.bias1D
+                    meta.outputTensor = op.result
                     patterns.append(DetectedPattern(
                         type: .matmulBiasActivation,
-                        operationIndices: [matmulDef.index, inputDef.index, index],
+                        operationIndices: indices.sorted(),
                         rootIndex: index,
-                        metadata: PatternMetadata()
+                        metadata: meta
                     ))
+                    for i in indices { claimed.insert(i) }
+                    continue
                 }
-                // Check for direct matmul
-                else if inputDef.op.kind == .dot || inputDef.op.kind == .dotGeneral {
-                    // Safety: don't match if the matmul result is used outside the pattern
-                    let matmulUses = useCount[inputDef.op.result] ?? 0
-                    let usesInPattern = op.operands.filter { $0 == inputDef.op.result }.count
-                    if matmulUses > usesInPattern { continue }
+            }
 
+            // Variant B: SiLU via multiply(x, logistic(x))
+            if op.kind == .multiply, op.operands.count == 2 {
+                let a = op.operands[0], b = op.operands[1]
+                var siluInput: TensorID? = nil
+                var sigIdx: Int? = nil
+                if let bDef = definingOps[b], bDef.op.kind == .logistic, bDef.op.operands.first == a,
+                   (useCount[b] ?? 0) == 1 {
+                    siluInput = a; sigIdx = bDef.index
+                } else if let aDef = definingOps[a], aDef.op.kind == .logistic, aDef.op.operands.first == b,
+                          (useCount[a] ?? 0) == 1 {
+                    siluInput = b; sigIdx = aDef.index
+                }
+                if let addTID = siluInput, let sIdx = sigIdx,
+                   let m = matchMatMulBias(addTID, expectedAddUses: 2) {
+                    var indices = [m.matmulIdx, m.addIdx, sIdx, index]
+                    if let bi = m.bcastIdx { indices.append(bi) }
+                    var meta = PatternMetadata()
+                    meta.activation = "silu"
+                    meta.inputTensor = m.bias1D
+                    meta.outputTensor = op.result
                     patterns.append(DetectedPattern(
                         type: .matmulBiasActivation,
-                        operationIndices: [inputDef.index, index],
+                        operationIndices: indices.sorted(),
                         rootIndex: index,
-                        metadata: PatternMetadata()
+                        metadata: meta
                     ))
+                    for i in indices { claimed.insert(i) }
+                    continue
                 }
+            }
+
+            // Variant C: tanh / logistic / customCall(gelu|relu|silu)
+            var actName: String? = nil
+            if op.kind == .tanh {
+                actName = "tanh"
+            } else if op.kind == .logistic {
+                // Only fuse standalone sigmoid (not the half of a SiLU multiply)
+                actName = "sigmoid"
+            } else if op.kind == .customCall, let target = op.attributes.callTargetName {
+                if target.contains("gelu") { actName = "gelu" }
+                else if target.contains("silu") { actName = "silu" }
+                else if target.contains("relu") { actName = "relu" }
+            }
+            if let actName, let firstOp = op.operands.first,
+               let m = matchMatMulBias(firstOp, expectedAddUses: 1) {
+                var indices = [m.matmulIdx, m.addIdx, index]
+                if let bi = m.bcastIdx { indices.append(bi) }
+                var meta = PatternMetadata()
+                meta.activation = actName
+                meta.inputTensor = m.bias1D
+                meta.outputTensor = op.result
+                patterns.append(DetectedPattern(
+                    type: .matmulBiasActivation,
+                    operationIndices: indices.sorted(),
+                    rootIndex: index,
+                    metadata: meta
+                ))
+                for i in indices { claimed.insert(i) }
+                continue
+            }
+        }
+
+        // Pass 2: Match MatMul + Bias (no activation — e.g. final linear projection)
+        for (index, op) in function.operations.enumerated() {
+            guard !claimed.contains(index), op.kind == .add else { continue }
+            let uses = useCount[op.result] ?? 0
+            guard uses >= 1 else { continue }
+            if let m = matchMatMulBias(op.result, expectedAddUses: uses) {
+                var indices = [m.matmulIdx, m.addIdx]
+                if let bi = m.bcastIdx { indices.append(bi) }
+                var meta = PatternMetadata()
+                meta.activation = "none"
+                meta.inputTensor = m.bias1D
+                meta.outputTensor = op.result
+                patterns.append(DetectedPattern(
+                    type: .matmulBiasActivation,
+                    operationIndices: indices.sorted(),
+                    rootIndex: index,
+                    metadata: meta
+                ))
+                for i in indices { claimed.insert(i) }
             }
         }
 

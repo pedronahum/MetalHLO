@@ -516,6 +516,22 @@ module @conv2d_bias_relu {
 
         var outputsPerLevel: [(level: String, output: [Float])] = []
 
+        // Compare against MPSGraph reference backend so shared Metal codegen bugs
+        // (present across all optimization levels) cannot silently pass.
+        do {
+            let refExecutable = try client.compile(mlir)
+            var inputBuffers: [Buffer] = []
+            for (data, shape) in inputs {
+                inputBuffers.append(client.createBuffer(data, shape: shape))
+            }
+            let refOutputs = try refExecutable.execute(inputBuffers)
+            let refFloats = try refOutputs[0].toFloatArray()
+            outputsPerLevel.append((level: "MPSGraph", output: refFloats))
+        } catch {
+            #expect(Bool(false), "\(name): MPSGraph reference failed: \(error)")
+            return
+        }
+
         // Run with each optimization level
         for level in OptimizationLevel.allCases {
             let config = CompilationConfig(optimizationLevel: level, enableCaching: false)
@@ -537,13 +553,13 @@ module @conv2d_bias_relu {
                 outputsPerLevel.append((level: "O\(level.rawValue)", output: outputFloats))
 
             } catch {
-                print("  O\(level.rawValue) failed: \(error)")
+                #expect(Bool(false), "\(name): O\(level.rawValue) failed: \(error)")
             }
         }
 
-        // Compare all outputs
-        guard outputsPerLevel.count >= 2 else {
-            #expect(Bool(false), "Need at least 2 optimization levels to compare")
+        // Compare all outputs (MPSGraph + O0..O3)
+        guard outputsPerLevel.count == OptimizationLevel.allCases.count + 1 else {
+            #expect(Bool(false), "\(name): expected all optimization levels to succeed, got \(outputsPerLevel.count - 1)/\(OptimizationLevel.allCases.count)")
             return
         }
 
@@ -555,20 +571,21 @@ module @conv2d_bias_relu {
             output.contains { $0.isNaN || $0.isInfinite }
         }
 
-        // Skip if baseline has invalid values - indicates a fundamental issue
         if hasInvalidValues(baseline.output) {
-            print("\(name): SKIPPED (baseline contains NaN/Inf)")
+            #expect(Bool(false), "\(name): baseline (\(baseline.level)) contains NaN/Inf")
             return
         }
 
-        print("\(name) results:")
-        print("  Baseline (\(baseline.level)): \(baseline.output)")
-
         for other in outputsPerLevel.dropFirst() {
-            // Skip comparison for levels that produce invalid values
-            // (known issue with certain optimization levels on some operations)
             if hasInvalidValues(other.output) {
-                print("  \(other.level): \(other.output) (SKIPPED - contains NaN/Inf)")
+                #expect(Bool(false), "\(name): \(other.level) produced NaN/Inf")
+                allMatch = false
+                continue
+            }
+
+            if baseline.output.count != other.output.count {
+                #expect(Bool(false), "\(name): \(other.level) output count \(other.output.count) != baseline \(baseline.output.count)")
+                allMatch = false
                 continue
             }
 
@@ -583,9 +600,8 @@ module @conv2d_bias_relu {
                 }
             }
 
-            print("  \(other.level): \(other.output) (max diff: \(maxDiff), match: \(matches))")
-
             if !matches {
+                print("  \(name) \(other.level) MISMATCH vs \(baseline.level): maxDiff=\(maxDiff) (tol=\(tolerance))")
                 allMatch = false
             }
         }

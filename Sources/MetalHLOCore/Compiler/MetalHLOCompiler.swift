@@ -47,8 +47,8 @@ public final class MetalHLOCompiler: @unchecked Sendable {
     /// Compilation configuration.
     public let config: Config
 
-    /// Compilation cache.
-    private let cache: InternalCompilationCache
+    /// Compilation cache (may be shared across compiler instances owned by a `Client`).
+    private let cache: SharedCompilationCache
 
     /// Analyzer for computing analysis results.
     private let analyzer: Analyzer
@@ -134,13 +134,21 @@ public final class MetalHLOCompiler: @unchecked Sendable {
     // MARK: - Initialization
 
     /// Creates a new compiler.
-    public init(device: MTLDevice, config: Config = .default) {
+    public init(
+        device: MTLDevice,
+        config: Config = .default,
+        sharedCache: SharedCompilationCache? = nil
+    ) {
         self.device = device
         self.config = config
-        self.cache = InternalCompilationCache()
+        self.cache = sharedCache ?? SharedCompilationCache()
         self.analyzer = Analyzer()
         self.passManager = PassManager(config: config.passManagerConfig)
-        self.memoryPlanner = StaticMemoryPlanner(config: config.memoryPlannerConfig)
+        var plannerConfig = config.memoryPlannerConfig
+        if ProcessInfo.processInfo.environment["METALHLO_DIRECT_OUTPUTS"] != "0" {
+            plannerConfig.excludeDirectOutputs = true
+        }
+        self.memoryPlanner = StaticMemoryPlanner(config: plannerConfig)
         self.codeGenerator = CodeGenerator(device: device, config: config.codeGeneratorConfig)
     }
 
@@ -151,10 +159,30 @@ public final class MetalHLOCompiler: @unchecked Sendable {
     /// - Parameter mlir: StableHLO MLIR source code.
     /// - Returns: A compiled executable ready for execution.
     /// - Throws: `CompilationError` if compilation fails.
+    /// Builds a collision-free cache key capturing the MLIR source and all
+    /// compilation settings that affect the generated executable.
+    private func executableCacheKey(for mlir: String) -> String {
+        let enabled = config.passManagerConfig.enabledPasses?.sorted().joined(separator: ",") ?? "<default>"
+        let disabled = config.passManagerConfig.disabledPasses.sorted().joined(separator: ",")
+        let env = ProcessInfo.processInfo.environment
+        let envFlags = [
+            env["METALHLO_DIRECT_OUTPUTS"] ?? "",
+            env["METALHLO_FUSE_LAYERNORM"] ?? "",
+            env["METALHLO_FUSE_SOFTMAX"] ?? "",
+            env["METALHLO_FUSE_MATMUL_EPILOGUE"] ?? "",
+            env["METALHLO_FUSE_REDUCE"] ?? "",
+            env["METALHLO_FUSE_BATCHNORM"] ?? "",
+            env["METALHLO_FUSE_STRICT"] ?? "",
+            env["METALHLO_FUSE_SELECT"] ?? "",
+            env["METALHLO_NO_REUSE"] ?? "",
+        ].joined(separator: "|")
+        return "\(config.optimizationLevel.rawValue)\0\(enabled)\0\(disabled)\0\(config.codeGeneratorConfig.fastMath)\0\(envFlags)\0\(mlir)"
+    }
+
     public func compile(_ mlir: String) throws -> CompiledExecutable {
         // Check cache first
-        let hash = mlir.hashValue
-        if config.enableCaching, let cached = cache.getCachedExecutable(hash: hash) {
+        let execKey = config.enableCaching ? executableCacheKey(for: mlir) : ""
+        if config.enableCaching, let cached = cache.getCachedExecutable(key: execKey) {
             return cached
         }
 
@@ -280,7 +308,7 @@ public final class MetalHLOCompiler: @unchecked Sendable {
 
         // Cache the result
         if config.enableCaching {
-            cache.cacheExecutable(hash: hash, executable: executable)
+            cache.cacheExecutable(key: execKey, executable: executable)
         }
 
         return executable
@@ -373,9 +401,14 @@ public final class MetalHLOCompiler: @unchecked Sendable {
 
     /// Compiles a single kernel to a pipeline state.
     private func compileKernel(_ spec: KernelSpec) throws -> MTLComputePipelineState {
-        // Check kernel cache
-        let sourceHash = spec.metalSource.hashValue
-        if let cached = cache.getCachedPipeline(hash: sourceHash) {
+        let isSteel = spec.metalSource.contains("Faithful port of mlx::steel::BlockMMA")
+        let isNAX = spec.metalSource.contains("NAX_GEMM_KERNEL")
+        let fastMath = config.codeGeneratorConfig.fastMath || isSteel || isNAX
+        let useMetal4 = spec.metalSource.contains("<MetalPerformancePrimitives/") || isSteel
+        let pipelineKey = "\(spec.entryPoint)\0\(fastMath)\0\(useMetal4)\0\(spec.sharedMemorySize > 0)\0\(spec.metalSource)"
+
+        // Check kernel cache (shared across compilations on the same Client)
+        if config.enableCaching, let cached = cache.getCachedPipeline(key: pipelineKey) {
             return cached
         }
 
@@ -384,13 +417,13 @@ public final class MetalHLOCompiler: @unchecked Sendable {
         defer { metalExecutionSemaphore.signal() }
 
         // Double-check cache after acquiring semaphore
-        if let cached = cache.getCachedPipeline(hash: sourceHash) {
+        if config.enableCaching, let cached = cache.getCachedPipeline(key: pipelineKey) {
             return cached
         }
 
         // Compile Metal source
         let compileOptions = MTLCompileOptions()
-        compileOptions.fastMathEnabled = config.codeGeneratorConfig.fastMath
+        compileOptions.fastMathEnabled = fastMath
 
         // Kernels that include MetalPerformancePrimitives need Metal language
         // 4.0 (the matmul2d / cooperative_tensor APIs are gated on
@@ -400,18 +433,10 @@ public final class MetalHLOCompiler: @unchecked Sendable {
         // on Apple9-class GPUs requires the newer language; fast-math lets
         // the compiler reassociate the FMA chain inside the inner kk loop.
         // Use the include line as a sentinel so other kernels keep the default.
-        let isSteel = spec.metalSource.contains("Faithful port of mlx::steel::BlockMMA")
-        let isNAX = spec.metalSource.contains("NAX_GEMM_KERNEL")
-        if spec.metalSource.contains("<MetalPerformancePrimitives/") || isSteel {
+        if useMetal4 {
             if #available(macOS 26.0, iOS 26.0, *) {
                 compileOptions.languageVersion = .version4_0
             }
-        }
-        // MLX compiles its NAX GEMM with fast-math; the matrix-coprocessor FMA
-        // lowering needs the reassociation it enables (otherwise the kernel
-        // runs ~3× slower). Match it for our Steel and NAX kernels.
-        if isSteel || isNAX {
-            compileOptions.fastMathEnabled = true
         }
 
         let library: MTLLibrary
@@ -470,7 +495,9 @@ public final class MetalHLOCompiler: @unchecked Sendable {
         }
 
         // Cache the pipeline
-        cache.cachePipeline(hash: sourceHash, pipeline: pipeline)
+        if config.enableCaching {
+            cache.cachePipeline(key: pipelineKey, pipeline: pipeline)
+        }
 
         return pipeline
     }
@@ -806,23 +833,25 @@ public final class MetalHLOCompiler: @unchecked Sendable {
     }
 }
 
-// MARK: - Internal Compilation Cache
+// MARK: - Shared Compilation Cache
 
-/// Internal cache for compiled pipelines and executables.
-/// This is separate from the public CompilationCache in Runtime.
-final class InternalCompilationCache: @unchecked Sendable {
-    private var pipelineCache: [Int: MTLComputePipelineState] = [:]
-    private var executableCache: [Int: CompiledExecutable] = [:]
+/// Thread-safe cache for compiled Metal pipelines and executables, shared
+/// across `MetalHLOCompiler` instances owned by a `Client`.
+public final class SharedCompilationCache: @unchecked Sendable {
+    private var pipelineCache: [String: MTLComputePipelineState] = [:]
+    private var executableCache: [String: CompiledExecutable] = [:]
     private let lock = NSLock()
 
-    var hitCount: Int = 0
-    var missCount: Int = 0
+    public private(set) var hitCount: Int = 0
+    public private(set) var missCount: Int = 0
 
-    func getCachedPipeline(hash: Int) -> MTLComputePipelineState? {
+    public init() {}
+
+    func getCachedPipeline(key: String) -> MTLComputePipelineState? {
         lock.lock()
         defer { lock.unlock() }
 
-        if let cached = pipelineCache[hash] {
+        if let cached = pipelineCache[key] {
             hitCount += 1
             return cached
         }
@@ -830,17 +859,17 @@ final class InternalCompilationCache: @unchecked Sendable {
         return nil
     }
 
-    func cachePipeline(hash: Int, pipeline: MTLComputePipelineState) {
+    func cachePipeline(key: String, pipeline: MTLComputePipelineState) {
         lock.lock()
         defer { lock.unlock() }
-        pipelineCache[hash] = pipeline
+        pipelineCache[key] = pipeline
     }
 
-    func getCachedExecutable(hash: Int) -> CompiledExecutable? {
+    func getCachedExecutable(key: String) -> CompiledExecutable? {
         lock.lock()
         defer { lock.unlock() }
 
-        if let cached = executableCache[hash] {
+        if let cached = executableCache[key] {
             hitCount += 1
             return cached
         }
@@ -848,13 +877,13 @@ final class InternalCompilationCache: @unchecked Sendable {
         return nil
     }
 
-    func cacheExecutable(hash: Int, executable: CompiledExecutable) {
+    func cacheExecutable(key: String, executable: CompiledExecutable) {
         lock.lock()
         defer { lock.unlock() }
-        executableCache[hash] = executable
+        executableCache[key] = executable
     }
 
-    func clear() {
+    public func clear() {
         lock.lock()
         defer { lock.unlock() }
         pipelineCache.removeAll()

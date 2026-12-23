@@ -83,6 +83,17 @@ public struct MemoryInterferenceGraph: Sendable {
 
 // MARK: - Memory Plan
 
+/// A byte range within the unified buffer.
+public struct ByteRange: Sendable, Hashable {
+    public let offset: Int
+    public let length: Int
+
+    public init(offset: Int, length: Int) {
+        self.offset = offset
+        self.length = length
+    }
+}
+
 /// Complete memory plan for zero-allocation execution.
 public struct MemoryPlan: Sendable {
     /// Total bytes needed (allocate once).
@@ -99,6 +110,16 @@ public struct MemoryPlan: Sendable {
 
     /// Peak memory usage during execution.
     public let peakMemory: Int
+
+    /// Sub-ranges of the unified buffer that MUST be zeroed before each
+    /// execution (e.g. f32 atomic add-scatter destinations). When empty,
+    /// the executor skips per-call host `memset` of the unified slab.
+    public let zeroInitRanges: [ByteRange]
+
+    /// Output tensors excluded from the unified buffer so the GPU writes
+    /// directly into the returned per-output `MTLBuffer` (eliminating the
+    /// `extractOutputs` host `memcpy`).
+    public let directOutputs: Set<TensorID>
 
     /// Statistics about the memory plan.
     public var statistics: Statistics {
@@ -125,13 +146,17 @@ public struct MemoryPlan: Sendable {
         tensorOffsets: [TensorID: Int],
         sharingGroups: [[TensorID]],
         executionOrder: [OperationID],
-        peakMemory: Int
+        peakMemory: Int,
+        zeroInitRanges: [ByteRange] = [],
+        directOutputs: Set<TensorID> = []
     ) {
         self.totalBytes = totalBytes
         self.tensorOffsets = tensorOffsets
         self.sharingGroups = sharingGroups
         self.executionOrder = executionOrder
         self.peakMemory = peakMemory
+        self.zeroInitRanges = zeroInitRanges
+        self.directOutputs = directOutputs
     }
 }
 
@@ -156,6 +181,11 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
 
         /// Maximum iterations for optimization.
         public var maxOptimizationIterations: Int = 100
+
+        /// When true, eligible computed return-value tensors are excluded from
+        /// the unified buffer so kernels write directly into per-output
+        /// `MTLBuffer`s instead of copying out of the slab.
+        public var excludeDirectOutputs: Bool = false
 
         public init() {}
     }
@@ -197,8 +227,29 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
         // 3. Build interference graph
         let interference = buildInterferenceGraph(viewSafeLifetimes)
 
-        // 4. Filter out inputs and constants - they come from external buffers, not the unified buffer
-        let intermediateLifetimes = viewSafeLifetimes.filter { !$0.value.isInput && !$0.value.isConstant }
+        // 3b. Identify direct outputs (computed return-value tensors that
+        // can be written directly into caller-owned MTLBuffers without
+        // passing through the unified buffer and host memcpy).
+        // Excludes: inputs, constants, reshapes (folded into zero-copy views
+        // of their source tensor), zero-size tensors, and f32 add-scatter
+        // outputs (which need pre-zeroed slots).
+        var directOutputs: Set<TensorID> = []
+        if config.excludeDirectOutputs {
+            let returnSet = Set(function.returnValues)
+            for op in function.operations {
+                guard returnSet.contains(op.result),
+                      op.kind != .constant,
+                      op.kind != .reshape,
+                      op.resultType.byteCount > 0,
+                      !Self.needsZeroedSlot(op) else { continue }
+                directOutputs.insert(op.result)
+            }
+        }
+
+        // 4. Filter out inputs, constants, and direct outputs - they come from external buffers, not the unified buffer
+        let intermediateLifetimes = viewSafeLifetimes.filter {
+            !$0.value.isInput && !$0.value.isConstant && !directOutputs.contains($0.key)
+        }
 
         // 5. Assign offsets.
         //
@@ -249,12 +300,23 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
         // 5. Identify sharing groups
         let groups = findSharingGroups(offsets, interference: interference, lifetimes: viewSafeLifetimes)
 
+        // 6. Record only the unified-buffer slots that genuinely require
+        // zero-initialization before execution (f32 atomic add-scatter).
+        var zeroInitRanges: [ByteRange] = []
+        for op in function.operations where Self.needsZeroedSlot(op) {
+            if let off = offsets[op.result], op.resultType.byteCount > 0 {
+                zeroInitRanges.append(ByteRange(offset: off, length: op.resultType.byteCount))
+            }
+        }
+
         return MemoryPlan(
             totalBytes: align(totalSize, to: config.pageAlignment),
             tensorOffsets: offsets,
             sharingGroups: groups,
             executionOrder: order,
-            peakMemory: peakMemory
+            peakMemory: peakMemory,
+            zeroInitRanges: zeroInitRanges,
+            directOutputs: directOutputs
         )
     }
 

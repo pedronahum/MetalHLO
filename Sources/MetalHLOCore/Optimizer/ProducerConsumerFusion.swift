@@ -84,6 +84,10 @@ public final class ProducerConsumerFusion: @unchecked Sendable {
     /// - Parameter function: The function to optimize.
     /// - Returns: The optimized function with fused operations.
     public func fuse(_ function: HLOFunction) -> HLOFunction {
+        // Cache environment flags once per fuse() invocation instead of inside inner loops.
+        let strictFusion = ProcessInfo.processInfo.environment["METALHLO_FUSE_STRICT"] != "0"
+        let fuseSelectEnabled = ProcessInfo.processInfo.environment["METALHLO_FUSE_SELECT"] != "0"
+
         // Build use/def information
         let useDefInfo = UseDefInfo(function: function)
 
@@ -102,7 +106,9 @@ public final class ProducerConsumerFusion: @unchecked Sendable {
                 rootIndex: index,
                 function: function,
                 useDefInfo: useDefInfo,
-                assigned: &assigned
+                assigned: &assigned,
+                strictFusion: strictFusion,
+                fuseSelectEnabled: fuseSelectEnabled
             )
 
             regions.append(region)
@@ -122,9 +128,32 @@ public final class ProducerConsumerFusion: @unchecked Sendable {
         rootIndex: Int,
         function: HLOFunction,
         useDefInfo: UseDefInfo,
-        assigned: inout Set<Int>
+        assigned: inout Set<Int>,
+        strictFusion: Bool,
+        fuseSelectEnabled: Bool
     ) -> FusionRegion {
         let rootOp = function.operations[rootIndex]
+
+        // Non-elementwise roots (dot_general, reduce, convolution, customCall,
+        // constants, etc.) and index-remapping roots (transpose, broadcastInDim,
+        // which cannot consume an in-region producer) can never emit as a
+        // fused_elementwise custom_call. Emit them immediately as single-op
+        // regions WITHOUT pulling in upstream elementwise ops, so those
+        // upstream ops remain unassigned and can fuse with each other.
+        if emitCustomCalls && (
+            !isElementwiseOp(rootOp.kind, fuseSelectEnabled: fuseSelectEnabled)
+            || rootOp.kind == .transpose
+            || rootOp.kind == .broadcastInDim
+        ) {
+            assigned.insert(rootIndex)
+            return FusionRegion(
+                operations: [rootOp],
+                indices: [rootIndex],
+                rootOperation: rootOp,
+                inputs: rootOp.operands,
+                shouldEmitAsCustomCall: false
+            )
+        }
 
         // Start with just the root operation
         var regionOps: [(Int, HLOOperation)] = [(rootIndex, rootOp)]
@@ -158,7 +187,8 @@ public final class ProducerConsumerFusion: @unchecked Sendable {
 
             // Check if producer can be fused
             if canFuse(producer: producerOp, producerIndex: producerIndex,
-                       intoRegion: regionIndices, useDefInfo: useDefInfo) {
+                       intoRegion: regionIndices, useDefInfo: useDefInfo,
+                       strictFusion: strictFusion, fuseSelectEnabled: fuseSelectEnabled) {
 
                 // Add producer to region
                 regionOps.append((producerIndex, producerOp))
@@ -216,7 +246,9 @@ public final class ProducerConsumerFusion: @unchecked Sendable {
         // serialization records per-op operand sources (external slot vs
         // prior chain-op result), so the codegen can express arbitrary
         // elementwise DAGs, not just strict left-to-right linear chains.
-        let allElementwise = orderedOps.allSatisfy { isElementwiseOp($0.kind) }
+        let allElementwise = orderedOps.allSatisfy {
+            isElementwiseOp($0.kind, fuseSelectEnabled: fuseSelectEnabled)
+        }
         // Safety for fused select: its predicate (operands[0]) must be produced
         // IN this chain (a prior compare → float register), never an external
         // bool buffer (which the float-typed chain would misread). If a select's
@@ -246,6 +278,21 @@ public final class ProducerConsumerFusion: @unchecked Sendable {
         let fitsBufferSlots = sortedInputs.count <= 28
         let canEmitAsCustomCall = emitCustomCalls && orderedOps.count > 1
             && allElementwise && !unsafeSelect && !unsafeShapeOp && fitsBufferSlots
+
+        // If we wanted to emit a fused chain but a region-level safety check
+        // (unsafeSelect, unsafeShapeOp, >28 buffer slots) rejected it, do NOT
+        // swallow the producers into an unfused region: emit only the root and
+        // leave its producers unassigned so they can fuse among themselves.
+        if emitCustomCalls && !canEmitAsCustomCall && regionOps.count > 1 {
+            assigned.insert(rootIndex)
+            return FusionRegion(
+                operations: [rootOp],
+                indices: [rootIndex],
+                rootOperation: rootOp,
+                inputs: rootOp.operands,
+                shouldEmitAsCustomCall: false
+            )
+        }
 
         // Mark this region's ops as assigned so the outer loop doesn't
         // revisit them. There's ONE exception: when the region will emit
@@ -284,7 +331,9 @@ public final class ProducerConsumerFusion: @unchecked Sendable {
         producer: HLOOperation,
         producerIndex: Int,
         intoRegion regionIndices: Set<Int>,
-        useDefInfo: UseDefInfo
+        useDefInfo: UseDefInfo,
+        strictFusion: Bool,
+        fuseSelectEnabled: Bool
     ) -> Bool {
         // Check if operation type is fusible
         guard isFusibleOp(producer.kind) else { return false }
@@ -297,9 +346,8 @@ public final class ProducerConsumerFusion: @unchecked Sendable {
         // whole region — `allElementwise` went false and EVERY op fell back to
         // standalone. Stopping growth at that boundary lets the elementwise
         // portion fuse instead. Opt out with METALHLO_FUSE_STRICT=0.
-        let strictFusion = ProcessInfo.processInfo.environment["METALHLO_FUSE_STRICT"] != "0"
         if strictFusion {
-            guard isChainEmittable(producer.kind) else { return false }
+            guard isChainEmittable(producer.kind, fuseSelectEnabled: fuseSelectEnabled) else { return false }
         }
 
         // Check if producer has single use (in the region)
@@ -478,16 +526,16 @@ public final class ProducerConsumerFusion: @unchecked Sendable {
     /// Ops the FusedElementwiseChain codegen can actually emit into a chain.
     /// = the `isElementwiseOp` set (which gates region emission) plus the few
     /// binary ops `elementwiseChainExpr` handles but `isElementwiseOp` omits.
-    private func isChainEmittable(_ kind: HLOOpKind) -> Bool {
+    private func isChainEmittable(_ kind: HLOOpKind, fuseSelectEnabled: Bool) -> Bool {
         switch kind {
         case .power, .remainder:
             return true
         default:
-            return isElementwiseOp(kind)
+            return isElementwiseOp(kind, fuseSelectEnabled: fuseSelectEnabled)
         }
     }
 
-    private func isElementwiseOp(_ kind: HLOOpKind) -> Bool {
+    private func isElementwiseOp(_ kind: HLOOpKind, fuseSelectEnabled: Bool) -> Bool {
         switch kind {
         // Binary elementwise operations
         case .add, .subtract, .multiply, .divide, .maximum, .minimum:
@@ -515,19 +563,12 @@ public final class ProducerConsumerFusion: @unchecked Sendable {
         // chain instead of stranding the producers. canFuse guards that a
         // select's predicate is an in-chain compare (no bool-buffer reads).
         case .compare, .select, .clamp:
-            return fuseSelect
+            return fuseSelectEnabled
 
         // Everything else is not supported by FusedElementwiseHandler
         default:
             return false
         }
-    }
-
-    /// Fuse compare/select/clamp into elementwise chains. On by default —
-    /// collapses softmax-mask (broadcast→compare→select) and erf/gelu
-    /// polynomial guards into single kernels. Opt out with METALHLO_FUSE_SELECT=0.
-    private var fuseSelect: Bool {
-        ProcessInfo.processInfo.environment["METALHLO_FUSE_SELECT"] != "0"
     }
 
     // MARK: - Code Emission
@@ -738,6 +779,23 @@ public final class ProducerConsumerFusion: @unchecked Sendable {
 public struct ReduceFusion: Sendable {
     public init() {}
 
+    private static func isIdentityInit(_ cv: ConstantValue, for kind: ReductionKind) -> Bool {
+        let v: Double
+        switch cv {
+        case .scalar(let d): v = d
+        case .splat(let d, _): v = d
+        case .dense(let arr, _) where arr.count == 1: v = arr[0]
+        default: return false
+        }
+        switch kind {
+        case .sum, .mean: return v == 0
+        case .product: return v == 1
+        case .max: return v == -Double.infinity || v <= -3.0e38
+        case .min: return v == Double.infinity || v >= 3.0e38
+        default: return false
+        }
+    }
+
     private static func reductionKindString(_ k: ReductionKind) -> String? {
         switch k {
         case .sum: return "sum"
@@ -776,6 +834,13 @@ public struct ReduceFusion: Sendable {
         let debug = ProcessInfo.processInfo.environment["METALHLO_DEBUG_REDUCE_FUSION"] == "1"
         var dbgTotal = 0, dbgNoKind = 0, dbgNoProducer = 0, dbgMultiUse = 0, dbgNotChain = 0, dbgOK = 0
 
+        // Map constant ops so we can verify that each reduce's init operand
+        // matches the reduction identity baked into generateFusedReduceSource.
+        var constMap: [String: ConstantValue] = [:]
+        for op in function.operations where op.kind == .constant {
+            if let cv = op.attributes.constantValue { constMap[op.result] = cv }
+        }
+
         // Decide, per reduce op, whether to fuse and what producer to absorb.
         var fusedProducerResults: Set<String> = []   // producers folded away
         var replacement: [Int: HLOOperation] = [:]    // reduce index → fused_reduce op
@@ -785,6 +850,11 @@ public struct ReduceFusion: Sendable {
             dbgTotal += 1
             guard let rk = op.attributes.reductionKind,
                   let rkStr = ReduceFusion.reductionKindString(rk) else { dbgNoKind += 1; continue }
+            // Verify standard identity init — generateFusedReduceSource bakes
+            // the identity into the kernel and does not bind the init buffer.
+            guard op.operands.count >= 2,
+                  let initCV = constMap[op.operands[1]],
+                  Self.isIdentityInit(initCV, for: rk) else { continue }
             guard let dataOperand = op.operands.first,
                   let (producer, _) = udi.definingOp(for: dataOperand) else { dbgNoProducer += 1; continue }
             guard udi.uses(of: producer.result).count == 1 else { dbgMultiUse += 1; continue }
@@ -796,12 +866,17 @@ public struct ReduceFusion: Sendable {
 
             // Build a pointwise chain + external operand list from the producer.
             guard let (chain, externals) = Self.chainFromProducer(producer) else { dbgNotChain += 1; continue }
-            dbgOK += 1
 
             let inShape = producer.resultType.shape       // pre-reduction shape
             let outShape = op.resultType.shape
-            let reduceDims = op.attributes.dimensions ?? []
+            let reduceDims = (op.attributes.dimensions ?? []).sorted()
             guard !reduceDims.isEmpty, !inShape.isEmpty else { continue }
+            // generateFusedReduceSource assumes a single contiguous block of
+            // reduced dimensions (outerIdx * reduceSize * innerSize + innerIdx).
+            // Non-contiguous reduceDims (e.g. [0, 2] on rank-3) cannot be
+            // indexed with a single stride — skip fusion.
+            guard reduceDims == Array(reduceDims.first!...reduceDims.last!) else { continue }
+            dbgOK += 1
 
             // Serialize config: chain (same {k,o,t,s} format) + reduce metadata.
             let chainArr = Self.serializeChain(chain)

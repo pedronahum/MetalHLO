@@ -253,6 +253,9 @@ public enum OptimizationPass: String, CaseIterable, Sendable {
             reduceFusion.rawValue,
             batchNormFusion.rawValue,
             normFusion.rawValue,
+            softmaxFusion.rawValue,
+            matmulBiasActFusion.rawValue,
+            transposeFolding.rawValue,
             finalDCE.rawValue,
         ])
         return passes

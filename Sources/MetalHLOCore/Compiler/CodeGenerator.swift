@@ -450,16 +450,10 @@ public final class CodeGenerator: @unchecked Sendable {
             return generateRMSNormSource(config, inputShapes: inputShapes)
 
         case .fusedLayerNorm(let config):
-            return generateLayerNormSource(config, inputShapes: inputShapes)
+            return generateLayerNormSource(config, inputShapes: inputShapes, elementType: elementType)
 
         case .fusedBatchNorm(let config):
-            // ResNet-style BN training goes through MPSGraph via the heterogeneous
-            // executor, not this IntegratedExecutor source-gen path. The LayerNorm
-            // generator is a safe stand-in if a BN custom_call ever reaches here:
-            // both consume (input, gamma, beta) plus epsilon — the shape semantics
-            // differ but small graphs that actually land in IntegratedExecutor
-            // won't hit BN under current pattern detection.
-            return generateLayerNormSource(config, inputShapes: inputShapes)
+            return generateBatchNormSource(config, inputShapes: inputShapes, outputShapes: outputShapes, elementType: elementType)
 
         case .fusedMatMulBiasAct(let config):
             return generateMatMulBiasActSource(config, inputShapes: inputShapes)
@@ -486,7 +480,7 @@ public final class CodeGenerator: @unchecked Sendable {
             return generateRoPESource(config, inputShapes: inputShapes)
 
         case .fusedSoftmax(let axis):
-            return generateSoftmaxSource(axis: axis, inputShapes: inputShapes)
+            return generateSoftmaxSource(axis: axis, inputShapes: inputShapes, elementType: elementType)
 
         case .fusedConvBiasAct(let config):
             return generateFusedConvBiasActSource(config, inputShapes: inputShapes, outputShapes: outputShapes, attributes: attributes, elementType: elementType)
@@ -1128,35 +1122,46 @@ public final class CodeGenerator: @unchecked Sendable {
     /// Generates a unary kernel with configurable element type.
     /// Uses float8 vectorization (two float4 per thread) for better memory bandwidth.
     private func generateUnaryKernel(entryPoint: String, operation: String, metalType: String = "float") -> String {
-        // Use vectorized kernel for float types
-        if metalType == "float" {
-            // The vector path names its float4 operand `x` too, so the scalar
-            // expression applies as-is (Metal's math functions have float4
-            // overloads).
+        // Use vectorized kernel for float/half/bfloat types (8 elements/thread).
+        // half and bfloat widen to float4 for compute so every Metal math
+        // function and float literal (1.0f, 0.333333f) resolves cleanly with
+        // full fp32 intermediate precision.
+        if metalType == "float" || metalType == "half" || metalType == "bfloat" {
+            let isF32 = (metalType == "float")
+            let vecType = "\(metalType)4"
+            let load0 = isF32
+                ? "reinterpret_cast<device const float4*>(input)[base]"
+                : "float4(reinterpret_cast<device const \(vecType)*>(input)[base])"
+            let load1 = isF32
+                ? "reinterpret_cast<device const float4*>(input)[base + 1]"
+                : "float4(reinterpret_cast<device const \(vecType)*>(input)[base + 1])"
+            let storeExpr: (String) -> String = isF32 ? { $0 } : { "\(vecType)(\($0))" }
+            let scalarLoad = isF32 ? "input[i]" : "float(input[i])"
+            let scalarStore: (String) -> String = isF32 ? { $0 } : { "\(metalType)(\($0))" }
             return """
             kernel void \(entryPoint)(
-                device const float* input [[buffer(0)]],
-                device float* output [[buffer(1)]],
+                device const \(metalType)* input [[buffer(0)]],
+                device \(metalType)* output [[buffer(1)]],
                 constant uint& count [[buffer(2)]],
                 uint tid [[thread_position_in_grid]])
             {
-                // Process 8 elements at a time using float4x2 vectorization
+                // Process 8 elements at a time using vec4x2 vectorization
                 uint idx8 = tid * 8;
                 uint count8 = count / 8;
 
                 if (tid < count8) {
-                    // Vectorized path: process 8 elements (two float4)
+                    // Vectorized path: process 8 elements (two vec4)
                     uint base = tid * 2;
-                    float4 x = reinterpret_cast<device const float4*>(input)[base];
-                    reinterpret_cast<device float4*>(output)[base] = \(operation);
-                    x = reinterpret_cast<device const float4*>(input)[base + 1];
-                    reinterpret_cast<device float4*>(output)[base + 1] = \(operation);
+                    float4 x = \(load0);
+                    reinterpret_cast<device \(vecType)*>(output)[base] = \(storeExpr(operation));
+                    x = \(load1);
+                    reinterpret_cast<device \(vecType)*>(output)[base + 1] = \(storeExpr(operation));
                 }
                 else if (tid == count8) {
                     // Handle remainder (up to 7 elements)
                     for (uint i = idx8; i < count; i++) {
-                        float x = input[i];
-                        output[i] = \(operation);
+                        float x = \(scalarLoad);
+                        output[i] = \(scalarStore(operation));
                     }
                 }
             }
@@ -1181,40 +1186,55 @@ public final class CodeGenerator: @unchecked Sendable {
     /// Generates a binary kernel with configurable element type.
     /// Uses float8 vectorization (two float4 per thread) for better memory bandwidth.
     private func generateBinaryKernel(entryPoint: String, operation: String, metalType: String = "float") -> String {
-        // Use vectorized kernel for float types
-        if metalType == "float" {
-            // The vector path names its float4 operands `a` and `b` too, so the
-            // scalar expression applies as-is: every float operation passed
-            // here (+ - * /, fmod, max, min, pow, atan2) has a float4 overload.
+        // Use vectorized kernel for float/half/bfloat types (8 elements/thread).
+        if metalType == "float" || metalType == "half" || metalType == "bfloat" {
+            let isF32 = (metalType == "float")
+            let vecType = "\(metalType)4"
+            let loadA0 = isF32
+                ? "reinterpret_cast<device const float4*>(inputA)[base]"
+                : "float4(reinterpret_cast<device const \(vecType)*>(inputA)[base])"
+            let loadB0 = isF32
+                ? "reinterpret_cast<device const float4*>(inputB)[base]"
+                : "float4(reinterpret_cast<device const \(vecType)*>(inputB)[base])"
+            let loadA1 = isF32
+                ? "reinterpret_cast<device const float4*>(inputA)[base + 1]"
+                : "float4(reinterpret_cast<device const \(vecType)*>(inputA)[base + 1])"
+            let loadB1 = isF32
+                ? "reinterpret_cast<device const float4*>(inputB)[base + 1]"
+                : "float4(reinterpret_cast<device const \(vecType)*>(inputB)[base + 1])"
+            let storeExpr: (String) -> String = isF32 ? { $0 } : { "\(vecType)(\($0))" }
+            let scalarA = isF32 ? "inputA[i]" : "float(inputA[i])"
+            let scalarB = isF32 ? "inputB[i]" : "float(inputB[i])"
+            let scalarStore: (String) -> String = isF32 ? { $0 } : { "\(metalType)(\($0))" }
 
             return """
             kernel void \(entryPoint)(
-                device const float* inputA [[buffer(0)]],
-                device const float* inputB [[buffer(1)]],
-                device float* output [[buffer(2)]],
+                device const \(metalType)* inputA [[buffer(0)]],
+                device const \(metalType)* inputB [[buffer(1)]],
+                device \(metalType)* output [[buffer(2)]],
                 constant uint& count [[buffer(3)]],
                 uint tid [[thread_position_in_grid]])
             {
-                // Process 8 elements at a time using float4x2 vectorization
+                // Process 8 elements at a time using vec4x2 vectorization
                 uint idx8 = tid * 8;
                 uint count8 = count / 8;
 
                 if (tid < count8) {
-                    // Vectorized path: process 8 elements (two float4)
+                    // Vectorized path: process 8 elements (two vec4)
                     uint base = tid * 2;
-                    float4 a = reinterpret_cast<device const float4*>(inputA)[base];
-                    float4 b = reinterpret_cast<device const float4*>(inputB)[base];
-                    reinterpret_cast<device float4*>(output)[base] = \(operation);
-                    a = reinterpret_cast<device const float4*>(inputA)[base + 1];
-                    b = reinterpret_cast<device const float4*>(inputB)[base + 1];
-                    reinterpret_cast<device float4*>(output)[base + 1] = \(operation);
+                    float4 a = \(loadA0);
+                    float4 b = \(loadB0);
+                    reinterpret_cast<device \(vecType)*>(output)[base] = \(storeExpr(operation));
+                    a = \(loadA1);
+                    b = \(loadB1);
+                    reinterpret_cast<device \(vecType)*>(output)[base + 1] = \(storeExpr(operation));
                 }
                 else if (tid == count8) {
                     // Handle remainder (up to 7 elements)
                     for (uint i = idx8; i < count; i++) {
-                        float a = inputA[i];
-                        float b = inputB[i];
-                        output[i] = \(operation);
+                        float a = \(scalarA);
+                        float b = \(scalarB);
+                        output[i] = \(scalarStore(operation));
                     }
                 }
             }
@@ -2841,6 +2861,28 @@ public final class CodeGenerator: @unchecked Sendable {
             fatalError("logAddExp reduction is only supported via reduce_window")
         }
 
+        let isContiguousReduce = !reduceDimSorted.isEmpty
+            && reduceDimSorted == Array(reduceDimSorted.first!...reduceDimSorted.last!)
+        let indexingCode: String
+        let elemIndexExpr: String
+        if isContiguousReduce || inputShape.isEmpty {
+            indexingCode = """
+            uint outerIdx = tgid / innerSize;
+            uint innerIdx = tgid % innerSize;
+            uint baseIdx = outerIdx * reduceSize * innerSize + innerIdx;
+            """
+            elemIndexExpr = "baseIdx + i * innerSize"
+        } else {
+            let (baseCode, rCode) = Self.nonContiguousReduceIndexing(
+                inputShape: inputShape,
+                reduceDims: reduceDimSorted,
+                outIdxVar: "tgid",
+                redIdxVar: "i"
+            )
+            indexingCode = baseCode
+            elemIndexExpr = "baseIdx + (\(rCode))"
+        }
+
         let source = """
         #include <metal_stdlib>
         using namespace metal;
@@ -2856,13 +2898,15 @@ public final class CodeGenerator: @unchecked Sendable {
         {
             if (tgid >= outputCount) return;
 
-            uint outerIdx = tgid / innerSize;
-            uint innerIdx = tgid % innerSize;
-            uint baseIdx = outerIdx * reduceSize * innerSize + innerIdx;
+            \(indexingCode)
 
             \(metalType) accum = \(initValue);
             for (uint i = 0; i < reduceSize; i++) {
-                \(metalType) val = input[baseIdx + i * innerSize];
+                \(metalType) val = input[\(elemIndexExpr)];
+                \(accumOp)
+            }
+            {
+                \(metalType) val = initVal[0];
                 \(accumOp)
             }
             output[tgid] = accum;
@@ -2870,6 +2914,46 @@ public final class CodeGenerator: @unchecked Sendable {
         """
 
         return (source, "kernel_reduce", TuningConfig(blockSize: 1))
+    }
+
+    /// Generates exact index arithmetic for reductions over non-contiguous
+    /// axes (e.g., `dims = [0, 2]` on `[2, 3, 4]`), where input elements do
+    /// not lie at a single constant stride.
+    private static func nonContiguousReduceIndexing(
+        inputShape: [Int],
+        reduceDims: [Int],
+        outIdxVar: String,
+        redIdxVar: String
+    ) -> (baseCode: String, rOffsetCode: String) {
+        let rank = inputShape.count
+        var strides = [Int](repeating: 1, count: rank)
+        for d in stride(from: rank - 2, through: 0, by: -1) {
+            strides[d] = strides[d + 1] * inputShape[d + 1]
+        }
+        let reduceSet = Set(reduceDims)
+        let keptDims = (0..<rank).filter { !reduceSet.contains($0) }
+
+        // Decompose outIdxVar across keptDims (innermost to outermost)
+        var baseLines: [String] = ["uint baseIdx = 0u;", "uint _remOut = \(outIdxVar);"]
+        for d in keptDims.reversed() {
+            let dimSize = max(inputShape[d], 1)
+            baseLines.append("baseIdx += (_remOut % \(dimSize)u) * \(strides[d])u;")
+            baseLines.append("_remOut /= \(dimSize)u;")
+        }
+
+        // Decompose redIdxVar across reduceDims (innermost to outermost)
+        var rTerms: [String] = []
+        var redDiv = 1
+        for d in reduceDims.reversed() {
+            let dimSize = max(inputShape[d], 1)
+            let coordExpr = redDiv == 1
+                ? "(\(redIdxVar) % \(dimSize)u)"
+                : "((\(redIdxVar) / \(redDiv)u) % \(dimSize)u)"
+            rTerms.append("(\(coordExpr) * \(strides[d])u)")
+            redDiv *= dimSize
+        }
+        let rOffset = rTerms.isEmpty ? "0u" : rTerms.joined(separator: " + ")
+        return (baseLines.joined(separator: "\n            "), rOffset)
     }
 
     /// Generates an arg-reduce (argmax/argmin index) kernel. This is the index
@@ -3951,7 +4035,9 @@ public final class CodeGenerator: @unchecked Sendable {
         // columns, giving 128 outputs/TG with cacheline-coalesced W reads.
         // Split-K GEMV: 4 simdgroups per TG cooperate on K, sum partials via
         // threadgroup memory. Requires K divisible by tk*numSimd = 8*4 = 32.
-        if isFloat && M == 1 && batchSize == 1 && !transA && !transB
+        let gemvInputType = attributes.inputElementTypes?.first ?? elementType
+        if elementType == .float32 && gemvInputType == .float32
+           && M == 1 && batchSize == 1 && !transA && !transB
            && N >= 64 && N % 2 == 0 && K % 32 == 0 {
             return generateGEMVSource(K: K, N: N, metalType: metalType)
         }
@@ -5564,6 +5650,29 @@ public final class CodeGenerator: @unchecked Sendable {
         // Use parallel tree reduction with SIMD intrinsics for better performance
         let blockSize = 1024  // Increased from 256 for better occupancy
 
+        let reduceDimSorted = reduceDims.sorted()
+        let isContiguousReduce = !reduceDimSorted.isEmpty
+            && reduceDimSorted == Array(reduceDimSorted.first!...reduceDimSorted.last!)
+        let baseIdxCode: String
+        let inputIdxExpr: String
+        if isContiguousReduce || inputShape.isEmpty {
+            baseIdxCode = """
+            uint outerIdx = tgid / innerSize;
+            uint innerIdx = tgid % innerSize;
+            uint baseInputIdx = outerIdx * reduceSize * innerSize + innerIdx;
+            """
+            inputIdxExpr = "baseInputIdx + r * innerSize"
+        } else {
+            let (baseCode, rCode) = Self.nonContiguousReduceIndexing(
+                inputShape: inputShape,
+                reduceDims: reduceDimSorted,
+                outIdxVar: "tgid",
+                redIdxVar: "r"
+            )
+            baseIdxCode = baseCode.replacingOccurrences(of: "baseIdx", with: "baseInputIdx")
+            inputIdxExpr = "baseInputIdx + (\(rCode))"
+        }
+
         let source = """
         #include <metal_stdlib>
         using namespace metal;
@@ -5592,16 +5701,14 @@ public final class CodeGenerator: @unchecked Sendable {
             if (tgid >= outputCount) return;
 
             // Compute output coordinates
-            uint outerIdx = tgid / innerSize;
-            uint innerIdx = tgid % innerSize;
-            uint baseInputIdx = outerIdx * reduceSize * innerSize + innerIdx;
+            \(baseIdxCode)
 
             // Phase 1: Each thread reduces its assigned chunk of the reduction dimension
             float accum = \(initValue);
 
             // Stride through reduction dimension, each thread handles multiple elements
             for (uint r = tid; r < reduceSize; r += tgSize) {
-                uint inputIdx = baseInputIdx + r * innerSize;
+                uint inputIdx = \(inputIdxExpr);
                 float val = input[inputIdx];
                 \(accumOp)
             }
@@ -5705,7 +5812,11 @@ public final class CodeGenerator: @unchecked Sendable {
         }
         var declarePtrs = ""
         for w in 0..<nWrites {
-            declarePtrs += "            device const float* ptr\(w) = input + (outputBase + \(w)u) * reduceSize + simd_lane * N_READS;\n"
+            // Clamp row index to outputCount - 1 so trailing rows in the final
+            // threadgroup never read past the end of `input` when outputCount
+            // is not a multiple of N_WRITES; stores remain guarded by `< outputCount`.
+            declarePtrs += "            uint row\(w) = min(outputBase + \(w)u, outputCount - 1u);\n"
+            declarePtrs += "            device const float* ptr\(w) = input + row\(w) * reduceSize + simd_lane * N_READS;\n"
         }
 
         let prelude = """
@@ -5995,113 +6106,311 @@ public final class CodeGenerator: @unchecked Sendable {
     }
 
     /// Generates LayerNorm source.
-    private func generateLayerNormSource(_ config: NormConfig, inputShapes: [[Int]]) -> (String, String, TuningConfig?) {
-        // Bake hiddenSize + epsilon as literals so binding matches the custom
-        // call's 3 operands [input, gamma, beta] + output — no scalar buffers
-        // (the executor doesn't bind extra scalars for a fused custom_call).
-        // SIMD-per-row: one simdgroup (32 lanes) reduces one row's mean+var
-        // cooperatively, then writes the affine output. 32 simdgroups/TG.
-        let hiddenSize = inputShapes.first?.last ?? 1
-        if ProcessInfo.processInfo.environment["METALHLO_FUSE_LAYERNORM"] == "1" {
-            FileHandle.standardError.write("[ln-codegen] generateLayerNormSource called H=\(hiddenSize) inputShapes=\(inputShapes)\n".data(using: .utf8)!)
+    private func generateLayerNormSource(
+        _ config: NormConfig,
+        inputShapes: [[Int]],
+        elementType: ElementType = .float32
+    ) -> (String, String, TuningConfig?) {
+        // Bake hiddenSize + totalRows + epsilon as literals so binding matches
+        // the custom call's 3 operands [input, gamma, beta] + output.
+        // SIMD-per-row: 1 simdgroup (32 lanes) per row, 8 simdgroups/TG (256 threads).
+        let inShape = inputShapes.first ?? [1]
+        let hiddenSize = max(inShape.last ?? 1, 1)
+        let totalRows = max(inShape.count >= 2 ? inShape.dropLast().reduce(1, *) : 1, 1)
+        let metalType = metalTypeName(for: elementType)
+        if ProcessInfo.processInfo.environment["METALHLO_DEBUG_LAYERNORM"] == "1" {
+            FileHandle.standardError.write("[ln-codegen] H=\(hiddenSize) rows=\(totalRows) type=\(metalType) eps=\(config.epsilon)\n".data(using: .utf8)!)
         }
+
+        // Fast path: fp32 with H % 4 == 0 and H <= 2048 -> float4 register cache
+        // (reads input from device memory ONCE instead of 3 times!).
+        if elementType == .float32 && hiddenSize % 4 == 0 && hiddenSize <= 2048 {
+            let h4 = hiddenSize / 4
+            let maxPerLane = max((h4 + 31) / 32, 1)
+            let source = """
+            #include <metal_stdlib>
+            using namespace metal;
+
+            kernel void kernel_layer_norm(
+                device const float* input [[buffer(0)]],
+                device const float* gamma [[buffer(1)]],
+                device const float* beta [[buffer(2)]],
+                device float* output [[buffer(3)]],
+                uint tgid [[threadgroup_position_in_grid]],
+                uint simd_lane [[thread_index_in_simdgroup]],
+                uint simd_group [[simdgroup_index_in_threadgroup]])
+            {
+                constexpr uint H = \(hiddenSize)u;
+                constexpr uint H4 = \(h4)u;
+                constexpr uint TOTAL_ROWS = \(totalRows)u;
+                uint row = tgid * 8u + simd_group;
+                if (row >= TOTAL_ROWS) return;
+
+                device const float4* inRow = reinterpret_cast<device const float4*>(input + row * H);
+                device const float4* gamma4 = reinterpret_cast<device const float4*>(gamma);
+                device const float4* beta4 = reinterpret_cast<device const float4*>(beta);
+                device float4* outRow = reinterpret_cast<device float4*>(output + row * H);
+
+                float4 vals[\(maxPerLane)];
+                float sum = 0.0f;
+                uint idx = 0;
+                for (uint i = simd_lane; i < H4; i += 32u) {
+                    float4 v = inRow[i];
+                    vals[idx++] = v;
+                    sum += (v.x + v.y) + (v.z + v.w);
+                }
+                float mean = simd_sum(sum) / float(H);
+
+                float vs = 0.0f;
+                for (uint k = 0; k < idx; ++k) {
+                    float4 d = vals[k] - mean;
+                    vs += dot(d, d);
+                }
+                float invStd = rsqrt(simd_sum(vs) / float(H) + \(config.epsilon)f);
+
+                uint k = 0;
+                for (uint i = simd_lane; i < H4; i += 32u) {
+                    float4 n = (vals[k++] - mean) * invStd;
+                    outRow[i] = n * gamma4[i] + beta4[i];
+                }
+            }
+            """
+            return (source, "kernel_layer_norm", TuningConfig(blockSize: 256))
+        }
+
+        // General path: any float type / arbitrary hiddenSize, with bounds check.
         let source = """
         #include <metal_stdlib>
         using namespace metal;
 
         kernel void kernel_layer_norm(
-            device const float* input [[buffer(0)]],
-            device const float* gamma [[buffer(1)]],
-            device const float* beta [[buffer(2)]],
-            device float* output [[buffer(3)]],
+            device const \(metalType)* input [[buffer(0)]],
+            device const \(metalType)* gamma [[buffer(1)]],
+            device const \(metalType)* beta [[buffer(2)]],
+            device \(metalType)* output [[buffer(3)]],
             uint tgid [[threadgroup_position_in_grid]],
             uint simd_lane [[thread_index_in_simdgroup]],
             uint simd_group [[simdgroup_index_in_threadgroup]])
         {
-            const uint H = \(hiddenSize)u;
-            uint row = tgid * 32u + simd_group;
+            constexpr uint H = \(hiddenSize)u;
+            constexpr uint TOTAL_ROWS = \(totalRows)u;
+            uint row = tgid * 8u + simd_group;
+            if (row >= TOTAL_ROWS) return;
             uint offset = row * H;
 
             float sum = 0.0f;
-            for (uint i = simd_lane; i < H; i += 32u) { sum += input[offset + i]; }
-            sum = simd_sum(sum);
-            float mean = sum / float(H);
+            for (uint i = simd_lane; i < H; i += 32u) { sum += float(input[offset + i]); }
+            float mean = simd_sum(sum) / float(H);
 
             float vs = 0.0f;
             for (uint i = simd_lane; i < H; i += 32u) {
-                float d = input[offset + i] - mean; vs += d * d;
+                float d = float(input[offset + i]) - mean;
+                vs += d * d;
             }
-            vs = simd_sum(vs);
-            float invStd = rsqrt(vs / float(H) + \(config.epsilon)f);
+            float invStd = rsqrt(simd_sum(vs) / float(H) + \(config.epsilon)f);
 
             for (uint i = simd_lane; i < H; i += 32u) {
-                float n = (input[offset + i] - mean) * invStd;
-                output[offset + i] = n * gamma[i] + beta[i];
+                float n = (float(input[offset + i]) - mean) * invStd;
+                output[offset + i] = \(metalType)(n * float(gamma[i]) + float(beta[i]));
             }
         }
         """
 
-        return (source, "kernel_layer_norm", TuningConfig(blockSize: 1024))
+        return (source, "kernel_layer_norm", TuningConfig(blockSize: 256))
+    }
+
+    /// Generates fused BatchNorm apply kernel.
+    ///
+    /// Operands (matching BatchNormFusionPass):
+    ///   buffer(0): input [..., C] (channel is last dim)
+    ///   buffer(1): gamma [C]
+    ///   buffer(2): beta [C]
+    ///   buffer(3): mean [C]
+    ///   buffer(4): variance [C]
+    ///   buffer(5): output [..., C]
+    ///   buffer(6): count (total elements)
+    private func generateBatchNormSource(
+        _ config: NormConfig,
+        inputShapes: [[Int]],
+        outputShapes: [[Int]],
+        elementType: ElementType = .float32
+    ) -> (String, String, TuningConfig?) {
+        let metalType = metalTypeName(for: elementType)
+        let channels = max(outputShapes.first?.last ?? inputShapes.first?.last ?? 1, 1)
+        let source = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        kernel void kernel_batch_norm(
+            device const \(metalType)* input [[buffer(0)]],
+            device const \(metalType)* gamma [[buffer(1)]],
+            device const \(metalType)* beta [[buffer(2)]],
+            device const \(metalType)* mean [[buffer(3)]],
+            device const \(metalType)* variance [[buffer(4)]],
+            device \(metalType)* output [[buffer(5)]],
+            constant uint& count [[buffer(6)]],
+            uint tid [[thread_position_in_grid]])
+        {
+            if (tid >= count) return;
+            uint c = tid % \(channels)u;
+            float x = float(input[tid]);
+            float m = float(mean[c]);
+            float v = float(variance[c]);
+            float g = float(gamma[c]);
+            float b = float(beta[c]);
+            float invStd = rsqrt(v + \(config.epsilon)f);
+            output[tid] = \(metalType)((x - m) * invStd * g + b);
+        }
+        """
+        return (source, "kernel_batch_norm", nil)
     }
 
     /// Generates numerically stable softmax kernel.
     /// softmax(x)_i = exp(x_i - max(x)) / sum(exp(x_j - max(x)))
-    private func generateSoftmaxSource(axis: Int, inputShapes: [[Int]]) -> (String, String, TuningConfig?) {
+    private func generateSoftmaxSource(
+        axis: Int,
+        inputShapes: [[Int]],
+        elementType: ElementType = .float32
+    ) -> (String, String, TuningConfig?) {
         let inputShape = inputShapes.first ?? []
         let rank = inputShape.count
-        // Resolve negative axis
         let resolvedAxis = axis < 0 ? rank + axis : axis
         let reductionSize = rank > 0 ? inputShape[resolvedAxis] : 1
-        // Batch = product of all dims except the reduction axis
-        let batchSize = inputShape.enumerated().filter { $0.offset != resolvedAxis }.map { $0.element }.reduce(1, *)
+        let batchSize = max(inputShape.enumerated().filter { $0.offset != resolvedAxis }.map { $0.element }.reduce(1, *), 1)
+        let metalType = metalTypeName(for: elementType)
 
         let source: String
         if resolvedAxis == rank - 1 {
-            // Common case: softmax over last axis. Use 1 simdgroup (32 threads)
-            // per output row. Threads cooperatively reduce across the row using
-            // SIMD intrinsics (no shared memory or threadgroup_barrier needed
-            // when the cooperating set fits in a single simdgroup). Mirrors the
-            // SIMD-per-output reduction kernel — proper parallelism across the
-            // reduction dimension.
-            source = """
-            #include <metal_stdlib>
-            using namespace metal;
+            // 8 simdgroups per TG (256 threads = 8 rows/TG).
+            if elementType == .float32 && reductionSize % 4 == 0 && reductionSize <= 2048 {
+                // Fast path: float4 register-cached single-read, single-exp!
+                let r4 = reductionSize / 4
+                let maxPerLane = max((r4 + 31) / 32, 1)
+                source = """
+                #include <metal_stdlib>
+                using namespace metal;
 
-            constant uint REDUCTION_SIZE = \(reductionSize);
-            constant uint BATCH_COUNT = \(batchSize);
+                kernel void kernel_softmax(
+                    device const float* input [[buffer(0)]],
+                    device float* output [[buffer(1)]],
+                    uint tgid [[threadgroup_position_in_grid]],
+                    uint simd_lane [[thread_index_in_simdgroup]],
+                    uint simd_group [[simdgroup_index_in_threadgroup]])
+                {
+                    constexpr uint R = \(reductionSize)u;
+                    constexpr uint R4 = \(r4)u;
+                    constexpr uint BATCH_COUNT = \(batchSize)u;
+                    uint batch = tgid * 8u + simd_group;
+                    if (batch >= BATCH_COUNT) return;
 
-            kernel void kernel_softmax(
-                device const float* input [[buffer(0)]],
-                device float* output [[buffer(1)]],
-                uint tgid [[threadgroup_position_in_grid]],
-                uint simd_lane [[thread_index_in_simdgroup]])
-            {
-                uint batch = tgid;
-                if (batch >= BATCH_COUNT) return;
-                uint offset = batch * REDUCTION_SIZE;
+                    device const float4* inRow = reinterpret_cast<device const float4*>(input + batch * R);
+                    device float4* outRow = reinterpret_cast<device float4*>(output + batch * R);
 
-                // Pass 1: find max for numerical stability.
-                float maxVal = -INFINITY;
-                for (uint i = simd_lane; i < REDUCTION_SIZE; i += 32u) {
-                    maxVal = max(maxVal, input[offset + i]);
+                    float4 vals[\(maxPerLane)];
+                    float maxVal = -INFINITY;
+                    uint idx = 0;
+                    for (uint i = simd_lane; i < R4; i += 32u) {
+                        float4 v = inRow[i];
+                        vals[idx++] = v;
+                        maxVal = max(maxVal, max(max(v.x, v.y), max(v.z, v.w)));
+                    }
+                    maxVal = simd_max(maxVal);
+
+                    float sumExp = 0.0f;
+                    for (uint k = 0; k < idx; ++k) {
+                        float4 e = exp(vals[k] - maxVal);
+                        vals[k] = e;
+                        sumExp += (e.x + e.y) + (e.z + e.w);
+                    }
+                    float invSum = 1.0f / simd_sum(sumExp);
+
+                    uint k = 0;
+                    for (uint i = simd_lane; i < R4; i += 32u) {
+                        outRow[i] = vals[k++] * invSum;
+                    }
                 }
-                maxVal = simd_max(maxVal);
+                """
+            } else if reductionSize <= 1024 {
+                // Scalar register-cached single-read, single-exp (supports f32/f16/bf16 and arbitrary R).
+                let maxPerLane = max((reductionSize + 31) / 32, 1)
+                source = """
+                #include <metal_stdlib>
+                using namespace metal;
 
-                // Pass 2: compute exp(x - max) and accumulate sum.
-                float sumExp = 0.0f;
-                for (uint i = simd_lane; i < REDUCTION_SIZE; i += 32u) {
-                    sumExp += exp(input[offset + i] - maxVal);
-                }
-                sumExp = simd_sum(sumExp);
+                kernel void kernel_softmax(
+                    device const \(metalType)* input [[buffer(0)]],
+                    device \(metalType)* output [[buffer(1)]],
+                    uint tgid [[threadgroup_position_in_grid]],
+                    uint simd_lane [[thread_index_in_simdgroup]],
+                    uint simd_group [[simdgroup_index_in_threadgroup]])
+                {
+                    constexpr uint R = \(reductionSize)u;
+                    constexpr uint BATCH_COUNT = \(batchSize)u;
+                    uint batch = tgid * 8u + simd_group;
+                    if (batch >= BATCH_COUNT) return;
+                    uint offset = batch * R;
 
-                // Pass 3: normalize. Re-read input + recompute exp to avoid
-                // a write-then-read round trip through device memory.
-                float invSum = 1.0f / sumExp;
-                for (uint i = simd_lane; i < REDUCTION_SIZE; i += 32u) {
-                    output[offset + i] = exp(input[offset + i] - maxVal) * invSum;
+                    float vals[\(maxPerLane)];
+                    float maxVal = -INFINITY;
+                    uint idx = 0;
+                    for (uint i = simd_lane; i < R; i += 32u) {
+                        float v = float(input[offset + i]);
+                        vals[idx++] = v;
+                        maxVal = max(maxVal, v);
+                    }
+                    maxVal = simd_max(maxVal);
+
+                    float sumExp = 0.0f;
+                    for (uint k = 0; k < idx; ++k) {
+                        float e = exp(vals[k] - maxVal);
+                        vals[k] = e;
+                        sumExp += e;
+                    }
+                    float invSum = 1.0f / simd_sum(sumExp);
+
+                    uint k = 0;
+                    for (uint i = simd_lane; i < R; i += 32u) {
+                        output[offset + i] = \(metalType)(vals[k++] * invSum);
+                    }
                 }
+                """
+            } else {
+                // Large reductionSize (> 1024 / > 2048): streaming 3-pass SIMD-per-row.
+                source = """
+                #include <metal_stdlib>
+                using namespace metal;
+
+                kernel void kernel_softmax(
+                    device const \(metalType)* input [[buffer(0)]],
+                    device \(metalType)* output [[buffer(1)]],
+                    uint tgid [[threadgroup_position_in_grid]],
+                    uint simd_lane [[thread_index_in_simdgroup]],
+                    uint simd_group [[simdgroup_index_in_threadgroup]])
+                {
+                    constexpr uint R = \(reductionSize)u;
+                    constexpr uint BATCH_COUNT = \(batchSize)u;
+                    uint batch = tgid * 8u + simd_group;
+                    if (batch >= BATCH_COUNT) return;
+                    uint offset = batch * R;
+
+                    float maxVal = -INFINITY;
+                    for (uint i = simd_lane; i < R; i += 32u) {
+                        maxVal = max(maxVal, float(input[offset + i]));
+                    }
+                    maxVal = simd_max(maxVal);
+
+                    float sumExp = 0.0f;
+                    for (uint i = simd_lane; i < R; i += 32u) {
+                        sumExp += exp(float(input[offset + i]) - maxVal);
+                    }
+                    float invSum = 1.0f / simd_sum(sumExp);
+
+                    for (uint i = simd_lane; i < R; i += 32u) {
+                        output[offset + i] = \(metalType)(exp(float(input[offset + i]) - maxVal) * invSum);
+                    }
+                }
+                """
             }
-            """
         } else {
             // General case: softmax over arbitrary axis
             var innerStride = 1
@@ -6118,8 +6427,8 @@ public final class CodeGenerator: @unchecked Sendable {
             constant uint REDUCTION_SIZE = \(reductionSize);
 
             kernel void kernel_softmax(
-                device const float* input [[buffer(0)]],
-                device float* output [[buffer(1)]],
+                device const \(metalType)* input [[buffer(0)]],
+                device \(metalType)* output [[buffer(1)]],
                 uint tid [[thread_position_in_grid]])
             {
                 if (tid >= \(batchSize)) return;
@@ -6128,22 +6437,19 @@ public final class CodeGenerator: @unchecked Sendable {
                 uint outer = tid / \(innerStride);
                 uint base = outer * \(outerStride) + inner;
 
-                // Pass 1: find max
                 float maxVal = -INFINITY;
                 for (uint i = 0; i < REDUCTION_SIZE; i++) {
-                    maxVal = max(maxVal, input[base + i * \(axisStride)]);
+                    maxVal = max(maxVal, float(input[base + i * \(axisStride)]));
                 }
 
-                // Pass 2: exp and sum
                 float sumExp = 0.0f;
                 for (uint i = 0; i < REDUCTION_SIZE; i++) {
-                    sumExp += exp(input[base + i * \(axisStride)] - maxVal);
+                    sumExp += exp(float(input[base + i * \(axisStride)]) - maxVal);
                 }
 
-                // Pass 3: normalize
                 float invSum = 1.0f / sumExp;
                 for (uint i = 0; i < REDUCTION_SIZE; i++) {
-                    output[base + i * \(axisStride)] = exp(input[base + i * \(axisStride)] - maxVal) * invSum;
+                    output[base + i * \(axisStride)] = \(metalType)(exp(float(input[base + i * \(axisStride)]) - maxVal) * invSum);
                 }
             }
             """
@@ -6152,30 +6458,141 @@ public final class CodeGenerator: @unchecked Sendable {
         return (source, "kernel_softmax", TuningConfig(blockSize: 256))
     }
 
-    /// Generates MatMul + Bias + Activation source.
+    /// Generates MatMul + Bias + Activation source using Metal 4 MPP
+    /// cooperative tensors (fuses bias + activation directly in accumulator
+    /// registers before storing C, eliminating all extra memory round-trips).
     private func generateMatMulBiasActSource(_ config: MatMulConfig, inputShapes: [[Int]]) -> (String, String, TuningConfig?) {
         let activationCode: String
         if let activation = config.activation {
             switch activation {
             case .relu: activationCode = "max(x, 0.0f)"
-            case .gelu: activationCode = "x * 0.5f * (1.0f + tanh(0.7978845608f * (x + 0.044715f * x * x * x)))"
+            case .gelu, .geluApproximate: activationCode = "x * 0.5f * (1.0f + tanh(0.7978845608f * (x + 0.044715f * x * x * x)))"
             case .silu: activationCode = "x / (1.0f + exp(-x))"
             case .tanh: activationCode = "tanh(x)"
             case .sigmoid: activationCode = "1.0f / (1.0f + exp(-x))"
-            case .geluApproximate: activationCode = "x * 0.5f * (1.0f + tanh(0.7978845608f * (x + 0.044715f * x * x * x)))"
             case .none: activationCode = "x"
             }
         } else {
             activationCode = "x"
         }
 
-        let biasCode = config.hasBias ? "result += bias[col];" : ""
+        let lhsShape = inputShapes.first ?? []
+        let rhsShape = inputShapes.count > 1 ? inputShapes[1] : []
+        let M = lhsShape.count >= 2 ? (config.transA ? lhsShape[lhsShape.count - 1] : lhsShape[lhsShape.count - 2]) : 0
+        let K = lhsShape.count >= 2 ? (config.transA ? lhsShape[lhsShape.count - 2] : lhsShape[lhsShape.count - 1]) : 0
+        let N = rhsShape.count >= 2 ? (config.transB ? rhsShape[rhsShape.count - 2] : rhsShape[rhsShape.count - 1]) : 0
 
+        // Choose cooperative-tensor tile geometry:
+        // - For smaller matrices (M <= 64 or N <= 256) or K % 32 != 0 (e.g. K=784),
+        //   use 64x64x16 (4 simdgroups) for higher TG occupancy and K % 16 support.
+        // - For larger matrices with K % 32 == 0, use coopGemmConfig() (typically 128x128x32).
+        let baseCfg = CodeGenerator.coopGemmConfig()
+        let useSmallTile = (M <= 64 || N <= 256 || K % baseCfg.tilek != 0)
+        let bm = useSmallTile ? 64 : baseCfg.bm
+        let bn = useSmallTile ? 64 : baseCfg.bn
+        let tilek = useSmallTile ? 16 : baseCfg.tilek
+        let nsg = useSmallTile ? 4 : baseCfg.nsg
+
+        // Use Metal 4 MPP cooperative tensor when macOS 26+ and K is a multiple of tilek.
+        let useCoopMPP: Bool = {
+            if #available(macOS 26.0, iOS 26.0, *) {
+                return K >= tilek && K % tilek == 0 && !rhsShape.isEmpty
+            }
+            return false
+        }()
+
+        if useCoopMPP {
+            let tuning = TuningConfig(
+                tileM: bm,
+                tileN: bn,
+                tileK: nil,
+                blockSize: nsg * 32,
+                useSharedMemory: false,
+                useSIMDGroups: true
+            )
+            let biasAddExpr = config.hasBias ? " + ((col < N) ? bias[col] : 0.0f)" : ""
+            let aExtent = config.transA ? "int32_t(M), int32_t(K)" : "int32_t(K), int32_t(M)"
+            let bExtent = config.transB ? "int32_t(K), int32_t(N)" : "int32_t(N), int32_t(K)"
+            let sAExpr = config.transA ? "A.slice(mRow, 0)" : "A.slice(0, mRow)"
+            let sBExpr = config.transB ? "B.slice(0, nCol)" : "B.slice(nCol, 0)"
+            let tAExpr = config.transA ? "A.slice(mRow, k)" : "A.slice(k, mRow)"
+            let tBExpr = config.transB ? "B.slice(k, nCol)" : "B.slice(nCol, k)"
+            let source = """
+            #include <metal_stdlib>
+            #include <metal_tensor>
+            #include <metal_cooperative_tensor>
+            #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+            using namespace metal;
+            using namespace mpp::tensor_ops;
+
+            #define BM \(bm)
+            #define BN \(bn)
+            #define TILEK \(tilek)
+            #define NSG \(nsg)
+
+            kernel void kernel_matmul_bias_act(
+                device float* A_ptr [[buffer(0)]],
+                device float* B_ptr [[buffer(1)]],
+                device const float* bias [[buffer(2)]],
+                device float* C_ptr [[buffer(3)]],
+                constant uint& M [[buffer(4)]],
+                constant uint& N [[buffer(5)]],
+                constant uint& K [[buffer(6)]],
+                uint3 tgid [[threadgroup_position_in_grid]])
+            {
+                tensor<device float, dextents<int32_t, 2>, tensor_inline> A(
+                    A_ptr, dextents<int32_t, 2>{\(aExtent)});
+                tensor<device float, dextents<int32_t, 2>, tensor_inline> B(
+                    B_ptr, dextents<int32_t, 2>{\(bExtent)});
+                tensor<device float, dextents<int32_t, 2>, tensor_inline> C(
+                    C_ptr, dextents<int32_t, 2>{int32_t(N), int32_t(M)});
+
+                constexpr auto desc = matmul2d_descriptor(
+                    BM, BN, TILEK,
+                    \(config.transA ? "true" : "false"), \(config.transB ? "true" : "false"),
+                    true,
+                    matmul2d_descriptor::mode::multiply_accumulate);
+                matmul2d<desc, execution_simdgroups<NSG>> op;
+
+                const uint mRow = tgid.y * BM;
+                const uint nCol = tgid.x * BN;
+
+                auto sA = \(sAExpr);
+                auto sB = \(sBExpr);
+                auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    cT[i] = 0.0f;
+                }
+
+                for (uint k = 0; k + TILEK <= K; k += TILEK) {
+                    auto tA = \(tAExpr);
+                    auto tB = \(tBExpr);
+                    op.run(tA, tB, cT);
+                }
+
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto coord = cT.get_multidimensional_index(i);
+                        uint col = nCol + uint(coord[0]);
+                        float x = cT[i]\(biasAddExpr);
+                        cT[i] = \(activationCode);
+                    }
+                }
+
+                auto mC = C.slice(nCol, mRow);
+                cT.store(mC);
+            }
+            """
+            return (source, "kernel_matmul_bias_act", tuning)
+        }
+
+        // Fallback for non-multiple-of-TILEK or pre-macOS-26 devices
+        let biasCode = config.hasBias ? "result += bias[col];" : ""
         let source = """
         #include <metal_stdlib>
         using namespace metal;
-
-        #define TILE_SIZE 32
 
         kernel void kernel_matmul_bias_act(
             device const float* A [[buffer(0)]],
@@ -6194,7 +6611,9 @@ public final class CodeGenerator: @unchecked Sendable {
 
             float sum = 0.0f;
             for (uint k = 0; k < K; k++) {
-                sum += A[row * K + k] * B[k * N + col];
+                float aVal = \(config.transA ? "A[k * M + row]" : "A[row * K + k]");
+                float bVal = \(config.transB ? "B[col * K + k]" : "B[k * N + col]");
+                sum += aVal * bVal;
             }
 
             float result = sum;
@@ -6205,7 +6624,7 @@ public final class CodeGenerator: @unchecked Sendable {
         }
         """
 
-        return (source, "kernel_matmul_bias_act", TuningConfig.matmul)
+        return (source, "kernel_matmul_bias_act", TuningConfig(useSharedMemory: false))
     }
 
     /// Generates GELU source.
@@ -6374,6 +6793,25 @@ public final class CodeGenerator: @unchecked Sendable {
         }
         let outputBufferIndex = inputCount
 
+        // Fast-path: vectorize elementwise chains (float4 / half4 / bfloat4 —
+        // 4 elements/thread with scalar tail) when all inputs & outputs are
+        // matching float types, no transpose/compare/select/clamp, and any
+        // broadcastInDim is scalar, 1D last-axis (innerDim % 4 == 0), or
+        // leading-dims row broadcast (trailingStride % 4 == 0).
+        if let vecSource = tryGenerateVectorizedElementwiseChainSource(
+            chain: chain,
+            inputShapes: inputShapes,
+            outputShape: outputShape,
+            elementType: elementType,
+            metalType: metalType,
+            inputCount: inputCount,
+            slotMetalType: slotMetalType,
+            inputParams: inputParams,
+            outputBufferIndex: outputBufferIndex
+        ) {
+            return (vecSource, "kernel_elementwise_chain", TuningConfig(elementsPerThread: 4))
+        }
+
         func externalRef(_ slot: Int) -> String {
             if slot < inputShapes.count {
                 let count = inputShapes[slot].reduce(1, *)
@@ -6436,8 +6874,17 @@ public final class CodeGenerator: @unchecked Sendable {
             preamble += "    // \(op.kind) at chain op \(i): in \(inShape) dims \(dims) out \(opOutShape)\n"
             preamble += "    uint t\(i)_rem = tid;\n"
             for d in 0..<opOutShape.count {
-                preamble += "    uint t\(i)_c\(d) = t\(i)_rem / \(outStrides[d])u;\n"
-                preamble += "    t\(i)_rem = t\(i)_rem % \(outStrides[d])u;\n"
+                let s = outStrides[d]
+                if s == 1 {
+                    preamble += "    uint t\(i)_c\(d) = t\(i)_rem;\n"
+                } else if s > 0 && (s & (s - 1)) == 0 {
+                    let shift = s.trailingZeroBitCount
+                    preamble += "    uint t\(i)_c\(d) = t\(i)_rem >> \(shift)u;\n"
+                    preamble += "    t\(i)_rem = t\(i)_rem & \(s - 1)u;\n"
+                } else {
+                    preamble += "    uint t\(i)_c\(d) = t\(i)_rem / \(s)u;\n"
+                    preamble += "    t\(i)_rem = t\(i)_rem % \(s)u;\n"
+                }
             }
 
             // For each input dim d, which OUTPUT-coordinate axis supplies it:
@@ -6513,6 +6960,174 @@ public final class CodeGenerator: @unchecked Sendable {
         """
 
         return (source, "kernel_elementwise_chain", nil)
+    }
+
+    /// Attempts to generate a 4-wide vectorized (`float4`/`half4`/`bfloat4`)
+    /// elementwise chain kernel with a scalar tail for `count % 4 != 0`.
+    /// Returns `nil` when the chain uses ops or broadcast shapes that require
+    /// the general scalar path.
+    private func tryGenerateVectorizedElementwiseChainSource(
+        chain: FusedElementwiseChain,
+        inputShapes: [[Int]],
+        outputShape: [Int],
+        elementType: ElementType,
+        metalType: String,
+        inputCount: Int,
+        slotMetalType: (Int) -> String,
+        inputParams: [String],
+        outputBufferIndex: Int
+    ) -> String? {
+        guard elementType == .float32 || elementType == .float16 || elementType == .bfloat16 else {
+            return nil
+        }
+        guard !chain.ops.isEmpty else { return nil }
+        for slot in 0..<inputCount {
+            if slotMetalType(slot) != metalType { return nil }
+        }
+
+        // Classify any broadcastInDim op in the chain and reject unsupported ops.
+        enum VecBroadcastKind {
+            case scalar(slot: Int)
+            case lastDim(slot: Int, innerDim: Int)        // [innerDim] -> [..., innerDim]
+            case leadingDims(slot: Int, trailingStride: Int) // [D0..Dk] -> [D0..Dk, trailing...]
+        }
+        var bcastMap: [Int: VecBroadcastKind] = [:]
+
+        for (i, op) in chain.ops.enumerated() {
+            switch op.kind {
+            case .transpose, .compare, .select, .clamp:
+                return nil
+            case .broadcastInDim:
+                guard case .external(let slot) = op.operands.first,
+                      slot < inputShapes.count else { return nil }
+                let inShape = inputShapes[slot]
+                let inCount = inShape.reduce(1, *)
+                if inCount == 1 {
+                    bcastMap[i] = .scalar(slot: slot)
+                    continue
+                }
+                guard let dims = op.dimensions, let opOutShape = op.outputShape,
+                      dims.count == inShape.count, !opOutShape.isEmpty else { return nil }
+                let outRank = opOutShape.count
+                // Case A: 1D last-dim broadcast (e.g. bias [N] -> [M, N] or [B, S, N])
+                if dims.count == 1 && dims[0] == outRank - 1
+                    && inShape[0] == opOutShape[outRank - 1]
+                    && inShape[0] >= 4 && inShape[0] % 4 == 0 {
+                    bcastMap[i] = .lastDim(slot: slot, innerDim: inShape[0])
+                    continue
+                }
+                // Case B: leading-dims broadcast (e.g. row stats [B, S] -> [B, S, H])
+                if dims == Array(0..<inShape.count)
+                    && inShape == Array(opOutShape.prefix(inShape.count))
+                    && inShape.count < outRank {
+                    let trailing = opOutShape.dropFirst(inShape.count).reduce(1, *)
+                    if trailing >= 4 && trailing % 4 == 0 {
+                        bcastMap[i] = .leadingDims(slot: slot, trailingStride: trailing)
+                        continue
+                    }
+                }
+                return nil
+            default:
+                break
+            }
+        }
+
+        let isF32 = (elementType == .float32)
+        let vecType = "\(metalType)4"
+
+        func vecExternalRef(_ slot: Int) -> String {
+            if slot < inputShapes.count && inputShapes[slot].reduce(1, *) == 1 {
+                return "float4(float(input\(slot)[0]))"
+            }
+            return isF32
+                ? "reinterpret_cast<device const float4*>(input\(slot))[tid]"
+                : "float4(reinterpret_cast<device const \(vecType)*>(input\(slot))[tid])"
+        }
+
+        func scalarExternalRef(_ slot: Int) -> String {
+            if slot < inputShapes.count && inputShapes[slot].reduce(1, *) == 1 {
+                return isF32 ? "input\(slot)[0]" : "float(input\(slot)[0])"
+            }
+            return isF32 ? "input\(slot)[idx]" : "float(input\(slot)[idx])"
+        }
+
+        var vecBody = ""
+        var scalarBody = ""
+        for (i, op) in chain.ops.enumerated() {
+            if let bk = bcastMap[i] {
+                switch bk {
+                case .scalar(let slot):
+                    vecBody += "        float4 v\(i) = float4(float(input\(slot)[0]));\n"
+                    scalarBody += "            float v\(i) = float(input\(slot)[0]);\n"
+                case .lastDim(let slot, let innerDim):
+                    let inner4 = innerDim / 4
+                    let vecIdxExpr = (inner4 & (inner4 - 1)) == 0
+                        ? "(tid & \(inner4 - 1)u)"
+                        : "(tid % \(inner4)u)"
+                    let scalarIdxExpr = (innerDim & (innerDim - 1)) == 0
+                        ? "(idx & \(innerDim - 1)u)"
+                        : "(idx % \(innerDim)u)"
+                    let vecLoad = isF32
+                        ? "reinterpret_cast<device const float4*>(input\(slot))[\(vecIdxExpr)]"
+                        : "float4(reinterpret_cast<device const \(vecType)*>(input\(slot))[\(vecIdxExpr)])"
+                    vecBody += "        float4 v\(i) = \(vecLoad);\n"
+                    scalarBody += "            float v\(i) = float(input\(slot)[\(scalarIdxExpr)]);\n"
+                case .leadingDims(let slot, let trailingStride):
+                    let stride4 = trailingStride / 4
+                    let vecRowExpr = (stride4 & (stride4 - 1)) == 0
+                        ? "(tid >> \(stride4.trailingZeroBitCount)u)"
+                        : "(tid / \(stride4)u)"
+                    let scalarRowExpr = (trailingStride & (trailingStride - 1)) == 0
+                        ? "(idx >> \(trailingStride.trailingZeroBitCount)u)"
+                        : "(idx / \(trailingStride)u)"
+                    vecBody += "        float4 v\(i) = float4(float(input\(slot)[\(vecRowExpr)]));\n"
+                    scalarBody += "            float v\(i) = float(input\(slot)[\(scalarRowExpr)]);\n"
+                }
+                continue
+            }
+
+            let vecOperands = op.operands.map { src -> String in
+                switch src {
+                case .external(let slot): return vecExternalRef(slot)
+                case .prior(let k):       return "v\(k)"
+                }
+            }
+            let scalarOperands = op.operands.map { src -> String in
+                switch src {
+                case .external(let slot): return scalarExternalRef(slot)
+                case .prior(let k):       return "v\(k)"
+                }
+            }
+            let vecExpr = elementwiseChainExpr(kind: op.kind, operands: vecOperands, metalType: "float4", comparison: op.comparison)
+            let scalarExpr = elementwiseChainExpr(kind: op.kind, operands: scalarOperands, metalType: "float", comparison: op.comparison)
+            vecBody += "        float4 v\(i) = \(vecExpr);\n"
+            scalarBody += "            float v\(i) = \(scalarExpr);\n"
+        }
+
+        let lastVar = "v\(chain.ops.count - 1)"
+        let vecStore = isF32 ? lastVar : "\(vecType)(\(lastVar))"
+        let scalarStore = isF32 ? lastVar : "\(metalType)(\(lastVar))"
+
+        return """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        kernel void kernel_elementwise_chain(
+            \(inputParams.joined(separator: ",\n            ")),
+            device \(metalType)* output [[buffer(\(outputBufferIndex))]],
+            constant uint& count [[buffer(\(outputBufferIndex + 1))]],
+            uint tid [[thread_position_in_grid]])
+        {
+            uint base = tid * 4u;
+            if (base + 4u <= count) {
+        \(vecBody)        reinterpret_cast<device \(vecType)*>(output)[tid] = \(vecStore);
+            } else if (base < count) {
+                for (uint idx = base; idx < count; ++idx) {
+        \(scalarBody)            output[idx] = \(scalarStore);
+                }
+            }
+        }
+        """
     }
 
     /// Generates a single-pass fused-reduce kernel: applies a pointwise chain
@@ -7151,15 +7766,15 @@ public final class CodeGenerator: @unchecked Sendable {
                     return DispatchConfig.dispatch1D(elements: M * N * batchSize, threadgroupSize: 256)
                 }
 
-                // GEMV path: 1 simdgroup (32 threads) per TG, each TG handles
-                // gemvNWrites consecutive output columns. Dispatch
-                // ceildiv(N, gemvNWrites) threadgroups.
+                // GEMV path: split-K kernel uses `t.blockSize` threads (4 simdgroups = 128)
+                // per TG, each TG handling `gemvNWrites` consecutive output columns.
                 if let t = tuning, t.useGEMV {
                     let nw = max(1, t.gemvNWrites)
+                    let tgThreads = t.blockSize ?? 32
                     let numThreadgroups = (N + nw - 1) / nw
                     return DispatchConfig(
                         gridSize: MTLSize(width: numThreadgroups, height: 1, depth: 1),
-                        threadgroupSize: MTLSize(width: 32, height: 1, depth: 1)
+                        threadgroupSize: MTLSize(width: tgThreads, height: 1, depth: 1)
                     )
                 }
 
@@ -7352,7 +7967,7 @@ public final class CodeGenerator: @unchecked Sendable {
                 // Must not use the default float32 vectorized dispatch (8 elements/thread).
                 return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
             case .reverse, .pad, .concatenate, .iota, .select, .clamp,
-                 .dynamicSlice, .dynamicUpdateSlice:
+                 .dynamicSlice, .dynamicUpdateSlice, .reducePrecision:
                 // These kernels are NOT vectorized - 1 thread per element
                 return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
             case .topKValues, .topKIndices:
@@ -7377,7 +7992,7 @@ public final class CodeGenerator: @unchecked Sendable {
                 )
             }
 
-        case .fusedRMSNorm, .fusedBatchNorm:
+        case .fusedRMSNorm:
             if outputShape.count >= 2 {
                 let batch = outputShape.dropLast().reduce(1, *)
                 return DispatchConfig(
@@ -7386,28 +8001,37 @@ public final class CodeGenerator: @unchecked Sendable {
                 )
             }
 
+        case .fusedBatchNorm:
+            return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
+
         case .fusedLayerNorm:
-            // SIMD-per-row: 32 simdgroups/TG, one row each → 32 rows/TG.
-            if ProcessInfo.processInfo.environment["METALHLO_FUSE_LAYERNORM"] == "1" {
-                FileHandle.standardError.write("[ln-dispatch] outputShape=\(outputShape)\n".data(using: .utf8)!)
-            }
+            // SIMD-per-row: 8 simdgroups/TG (256 threads), one row each → 8 rows/TG.
             let lnRows: Int
             if outputShape.count >= 2 {
                 lnRows = outputShape.dropLast().reduce(1, *)
             } else {
-                // Fallback: rows = total / hiddenSize unknown → use totalElements/last.
                 lnRows = max(outputShape.last.map { totalElements / max($0, 1) } ?? totalElements, 1)
             }
-            let lnTgs = (lnRows + 31) / 32
+            let lnTgs = (lnRows + 7) / 8
             return DispatchConfig(
                 gridSize: MTLSize(width: max(lnTgs, 1), height: 1, depth: 1),
-                threadgroupSize: MTLSize(width: 1024, height: 1, depth: 1)
+                threadgroupSize: MTLSize(width: 256, height: 1, depth: 1)
             )
 
         case .fusedMatMulBiasAct:
             if outputShape.count >= 2 {
                 let M = outputShape[outputShape.count - 2]
                 let N = outputShape[outputShape.count - 1]
+                if let tuning = tuning, tuning.useSIMDGroups,
+                   let tileM = tuning.tileM, let tileN = tuning.tileN {
+                    let gridWidth = (N + tileN - 1) / tileN
+                    let gridHeight = (M + tileM - 1) / tileM
+                    let blockSize = tuning.blockSize ?? 128
+                    return DispatchConfig(
+                        gridSize: MTLSize(width: max(gridWidth, 1), height: max(gridHeight, 1), depth: 1),
+                        threadgroupSize: MTLSize(width: blockSize, height: 1, depth: 1)
+                    )
+                }
                 return DispatchConfig.dispatch2D(width: N, height: M)
             }
 
@@ -7416,8 +8040,10 @@ public final class CodeGenerator: @unchecked Sendable {
             return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
 
         case .fusedElementwise:
-            // FusedElementwise kernel is NOT vectorized - it processes 1 element per thread
-            // using tid directly as the element index. Do NOT use vectorized dispatch.
+            if let ept = tuning?.elementsPerThread, ept > 1 {
+                let groups = (totalElements + ept - 1) / ept
+                return DispatchConfig.dispatch1D(elements: groups, threadgroupSize: 256)
+            }
             return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
 
         case .fusedReduce:
@@ -7435,17 +8061,15 @@ public final class CodeGenerator: @unchecked Sendable {
             return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
 
         case .fusedSoftmax(let axis):
-            // Last-axis softmax: 1 simdgroup (32 threads) per output row.
-            // batch TGs each cooperatively reduce one row using simd_max /
-            // simd_sum — much faster than the previous "threads do redundant
-            // sequential scans" form which the 256-thread TG implied.
+            // Last-axis softmax: 8 simdgroups (256 threads) per TG, 1 row per simdgroup.
             let rank = outputShape.count
             let resolvedAxis = axis < 0 ? rank + axis : axis
-            if resolvedAxis == rank - 1 && outputShape.count >= 2 {
-                let batch = outputShape.dropLast().reduce(1, *)
+            if resolvedAxis == rank - 1 && outputShape.count >= 1 {
+                let batch = max(outputShape.count >= 2 ? outputShape.dropLast().reduce(1, *) : 1, 1)
+                let tgs = (batch + 7) / 8
                 return DispatchConfig(
-                    gridSize: MTLSize(width: batch, height: 1, depth: 1),
-                    threadgroupSize: MTLSize(width: 32, height: 1, depth: 1)
+                    gridSize: MTLSize(width: max(tgs, 1), height: 1, depth: 1),
+                    threadgroupSize: MTLSize(width: 256, height: 1, depth: 1)
                 )
             } else {
                 // General axis: 1D dispatch over batch elements
@@ -7457,8 +8081,8 @@ public final class CodeGenerator: @unchecked Sendable {
             break
         }
 
-        // For float elementwise operations, use vectorized dispatch (8 elements per thread)
-        if elementType == .float32 {
+        // For float/half/bfloat elementwise operations, use vectorized dispatch (8 elements per thread)
+        if elementType == .float32 || elementType == .float16 || elementType == .bfloat16 {
             let vectorizedCount = (totalElements + 7) / 8
             return DispatchConfig.dispatch1D(elements: vectorizedCount, threadgroupSize: 1024)
         }
@@ -7503,15 +8127,22 @@ public final class CodeGenerator: @unchecked Sendable {
             let (baseTensorID, viewOffset) = resolveViewChain(inputID)
 
             // Check if this is a constant (pre-materialized into constant buffer)
+            var bindingOffset = 0
             if constantIDs.contains(baseTensorID) {
                 source = .constant(id: baseTensorID)
+                bindingOffset = viewOffset
             }
             // Check if this is a function input (comes from external buffer)
             else if inputNames.contains(baseTensorID) {
                 source = .input(name: baseTensorID)
+                bindingOffset = viewOffset
             } else if let offset = memoryPlan.tensorOffsets[baseTensorID] {
                 // Intermediate result in the unified buffer (include view offset)
                 source = .unified(offset: offset + viewOffset)
+            } else if memoryPlan.directOutputs.contains(baseTensorID) {
+                // Output written directly into its own per-execute MTLBuffer
+                source = .output(name: baseTensorID)
+                bindingOffset = viewOffset
             } else if let offset = memoryPlan.tensorOffsets[inputID] {
                 // Fallback: try original tensor ID
                 source = .unified(offset: offset)
@@ -7523,6 +8154,7 @@ public final class CodeGenerator: @unchecked Sendable {
             bindings.append(BufferBinding(
                 index: index,
                 source: source,
+                offset: bindingOffset,
                 size: size,
                 access: .read
             ))
@@ -7559,6 +8191,39 @@ public final class CodeGenerator: @unchecked Sendable {
                 access: .read
             ))
             index += 1
+        }
+
+        // Add M, N, K dimension parameters for fused MatMul + Bias + Activation
+        if case .fusedMatMulBiasAct(let mmCfg) = op.type {
+            let inputShapes = op.inputs.compactMap { tensors[$0]?.shape }
+            if inputShapes.count >= 2 {
+                let lhsShape = inputShapes[0]
+                let rhsShape = inputShapes[1]
+                let M = lhsShape.count >= 2 ? (mmCfg.transA ? lhsShape[lhsShape.count - 1] : lhsShape[lhsShape.count - 2]) : 1
+                let K = lhsShape.count >= 2 ? (mmCfg.transA ? lhsShape[lhsShape.count - 2] : lhsShape[lhsShape.count - 1]) : 1
+                let N = rhsShape.count >= 2 ? (mmCfg.transB ? rhsShape[rhsShape.count - 2] : rhsShape[rhsShape.count - 1]) : 1
+                bindings.append(BufferBinding(
+                    index: index,
+                    source: .scalar(UInt32(M)),
+                    size: MemoryLayout<UInt32>.size,
+                    access: .read
+                ))
+                index += 1
+                bindings.append(BufferBinding(
+                    index: index,
+                    source: .scalar(UInt32(N)),
+                    size: MemoryLayout<UInt32>.size,
+                    access: .read
+                ))
+                index += 1
+                bindings.append(BufferBinding(
+                    index: index,
+                    source: .scalar(UInt32(K)),
+                    size: MemoryLayout<UInt32>.size,
+                    access: .read
+                ))
+                index += 1
+            }
         }
 
         // Add M, N, K dimension parameters for matmul operations
@@ -7736,7 +8401,7 @@ public final class CodeGenerator: @unchecked Sendable {
                 return UInt32(count)
             }
 
-        case .fusedConvBiasAct:
+        case .fusedConvBiasAct, .fusedBatchNorm:
             if let output = op.outputs.first {
                 let count = output.shape.isEmpty ? 1 : output.shape.reduce(1, *)
                 return UInt32(count)
@@ -7837,7 +8502,9 @@ public final class CodeGenerator: @unchecked Sendable {
                 return blockSize * elemSize
             }
         case .fusedMatMulBiasAct:
-            // For now, fusedMatMulBiasAct uses basic tiled approach
+            if tuning?.useSharedMemory == false {
+                return 0
+            }
             let tileSize = tuning?.tileM ?? 32
             return 2 * tileSize * tileSize * elemSize
         default:
