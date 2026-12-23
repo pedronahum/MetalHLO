@@ -2282,6 +2282,9 @@ func pjrt_loaded_executable_is_deleted(
     return nil
 }
 
+/// Cached once at library load so the hot execute path never copies `environ`.
+private let kProfilePJRT: Bool = ProcessInfo.processInfo.environment["METALHLO_PROFILE_PJRT"] == "1"
+
 func pjrt_loaded_executable_execute(
     _ args: UnsafeMutablePointer<PJRT_LoadedExecutable_Execute_Args>?
 ) -> UnsafeMutablePointer<PJRT_Error>? {
@@ -2289,7 +2292,7 @@ func pjrt_loaded_executable_execute(
         return makeError(PJRT_Error_Code_INVALID_ARGUMENT, "NULL args")
     }
     let loaded = fromOpaque(OpaquePointer(loadedPtr), as: PJRTLoadedExecutableImpl.self)
-    let profilePJRT = ProcessInfo.processInfo.environment["METALHLO_PROFILE_PJRT"] == "1"
+    let profilePJRT = kProfilePJRT
     let pjrtStart = profilePJRT ? CFAbsoluteTimeGetCurrent() : 0
 
     let numDevices = Int(args.pointee.num_devices)
@@ -2307,6 +2310,7 @@ func pjrt_loaded_executable_execute(
     // Extract input buffers from argument_lists[0]
     var inputs: [Buffer] = []
     if numDevices > 0 && numArgs > 0 {
+        inputs.reserveCapacity(numArgs)
         guard let argLists = args.pointee.argument_lists, let deviceArgs = argLists[0] else {
             return makeError(PJRT_Error_Code_INVALID_ARGUMENT, "NULL argument list for device 0")
         }

@@ -936,22 +936,29 @@ public final class Analyzer: @unchecked Sendable {
             // full chain — `firstOp.operands[0]` is the input X (set by
             // pointing at the `subtract`/`multiply` op that consumes it),
             // the affine operands carry gamma + beta.
-            if op.kind == .multiply, op.operands.count == 2 {
-                // Resolves a tensor through optional broadcast nodes to its
-                // rsqrt definer, returning that rsqrt op (or nil).
+            // Detect expanded normalization patterns. Two canonical forms:
+            //   1. `multiply(X, broadcast(rsqrt(<variance-chain>)))` (JAX / MLX)
+            //   2. `divide(X, broadcast(sqrt(<variance-chain>)))`   (Tlaloc / PyTorch)
+            // where the variance chain eventually contains a reduce(...).
+            // If X is `subtract(input, broadcast(reduce(input)))` we have
+            // LayerNorm; otherwise we have RMSNorm.
+            if (op.kind == .multiply || op.kind == .divide), op.operands.count == 2 {
+                let isDivideSqrt = (op.kind == .divide)
+                // Resolves a tensor through optional broadcast (and multiply
+                // for JAX gamma-folding) to its rsqrt/sqrt definer.
                 func rsqrtThrough(_ tid: TensorID) -> (op: HLOOperation, index: Int)? {
-                    // Walk back through broadcast AND multiply to find the rsqrt.
-                    // JAX folds gamma into the scale: the normalize multiply's
-                    // operand is `multiply(broadcast(rsqrt(var+eps)), broadcast(gamma))`,
-                    // not just `broadcast(rsqrt)`. Walk both multiply operands.
                     var stack: [(TensorID, Int)] = [(tid, 0)]
                     while let (cur, hops) = stack.popLast() {
                         if hops > 4 { continue }
                         guard let def = definingOps[cur] else { continue }
-                        if def.op.kind == .rsqrt { return def }
+                        if isDivideSqrt {
+                            if def.op.kind == .sqrt { return def }
+                        } else {
+                            if def.op.kind == .rsqrt { return def }
+                        }
                         if def.op.kind == .broadcastInDim, !def.op.operands.isEmpty {
                             stack.append((def.op.operands[0], hops + 1))
-                        } else if def.op.kind == .multiply {
+                        } else if !isDivideSqrt && def.op.kind == .multiply {
                             for o in def.op.operands { stack.append((o, hops + 1)) }
                         }
                     }
@@ -986,9 +993,7 @@ public final class Analyzer: @unchecked Sendable {
                     return false
                 }
 
-                // Find which operand carries the rsqrt; the other carries X.
-                // scaleOperand is the rsqrt-carrying side (= multiply(bc(rsqrt),
-                // bc(gamma)) when gamma is folded in).
+                // Find which operand carries the rsqrt/sqrt; the other carries X.
                 let xOperand: TensorID
                 let scaleOperand: TensorID
                 let rsqrtDef: (op: HLOOperation, index: Int)
@@ -996,7 +1001,7 @@ public final class Analyzer: @unchecked Sendable {
                     xOperand = op.operands[0]
                     scaleOperand = op.operands[1]
                     rsqrtDef = r
-                } else if let r = rsqrtThrough(op.operands[0]) {
+                } else if !isDivideSqrt, let r = rsqrtThrough(op.operands[0]) {
                     xOperand = op.operands[1]
                     scaleOperand = op.operands[0]
                     rsqrtDef = r

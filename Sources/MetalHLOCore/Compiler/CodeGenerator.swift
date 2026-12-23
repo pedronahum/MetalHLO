@@ -2665,12 +2665,15 @@ public final class CodeGenerator: @unchecked Sendable {
         let outFeatureDim = dimNumbers?.outputFeatureDimension ?? 3
         let outSpatialDims = dimNumbers?.outputSpatialDimensions ?? [1, 2]
 
-        guard inBatchDim == 0, inSpatialDims == [1, 2], inFeatureDim == 3,
-              kSpatialDims == [0, 1], kInFeatureDim == 2, kOutFeatureDim == 3,
-              outBatchDim == 0, outSpatialDims == [1, 2], outFeatureDim == 3 else {
-            return nil
-        }
-        guard weightsShape[0] == 1, weightsShape[1] == 1 else { return nil }
+        let isNHWC = inBatchDim == 0 && inSpatialDims == [1, 2] && inFeatureDim == 3
+            && kSpatialDims == [0, 1] && kInFeatureDim == 2 && kOutFeatureDim == 3
+            && outBatchDim == 0 && outSpatialDims == [1, 2] && outFeatureDim == 3
+            && weightsShape[0] == 1 && weightsShape[1] == 1
+        let isNCHW = inBatchDim == 0 && inFeatureDim == 1 && inSpatialDims == [2, 3]
+            && kOutFeatureDim == 0 && kInFeatureDim == 1 && kSpatialDims == [2, 3]
+            && outBatchDim == 0 && outFeatureDim == 1 && outSpatialDims == [2, 3]
+            && inputShape[0] == 1 && weightsShape[2] == 1 && weightsShape[3] == 1
+        guard isNHWC || isNCHW else { return nil }
         let strides = attributes.windowStrides ?? [1, 1]
         let padding = attributes.convPadding ?? [[0, 0], [0, 0]]
         let rhsDilation = attributes.rhsDilation ?? [1, 1]
@@ -2686,15 +2689,26 @@ public final class CodeGenerator: @unchecked Sendable {
             return nil
         }
 
-        let M = outputShape[0] * outputShape[1] * outputShape[2]
-        let K = inputShape[3]
-        let N = outputShape[3]
-        guard M >= 32, K >= 16, K % 16 == 0, N >= 16 else { return nil }
+        let M: Int
+        let K: Int
+        let N: Int
+        if isNHWC {
+            M = outputShape[0] * outputShape[1] * outputShape[2]
+            K = inputShape[3]
+            N = outputShape[3]
+            guard M >= 32, K >= 16, K % 16 == 0, N >= 16 else { return nil }
+        } else {
+            // NCHW batch=1: Y[Cout, H*W] = W[Cout, Cin] @ X[Cin, H*W]
+            M = outputShape[1]
+            K = inputShape[1]
+            N = outputShape[2] * outputShape[3]
+            guard M >= 16, K >= 16, K % 16 == 0, N >= 32 else { return nil }
+        }
 
-        let bm = 64
-        let bn = (N >= 64) ? 64 : 32
+        let bm = (M >= 64) ? 64 : 32
+        let bn = (N >= 128 && M <= 32) ? 128 : ((N >= 64) ? 64 : 32)
         let tilek = (K % 32 == 0) ? 32 : 16
-        let nsg = (bn == 64) ? 4 : 2
+        let nsg = (bm == 64 || bn >= 64) ? 4 : 2
         let exactFp32 = ProcessInfo.processInfo.environment["METALHLO_EXACT_FP32"] == "1"
         let relaxedFlag = exactFp32 ? "false" : "true"
 
@@ -2729,12 +2743,21 @@ public final class CodeGenerator: @unchecked Sendable {
 
         let epilogueCode: String
         if hasBias || activation != .none {
-            let biasAdd = hasBias ? " + ((col < uint(N_DIM)) ? bias[col] : 0.0f)" : ""
+            let biasAdd: String
+            if hasBias {
+                biasAdd = isNHWC
+                    ? " + ((col < uint(N_DIM)) ? bias[col] : 0.0f)"
+                    : " + ((row < uint(M_DIM)) ? bias[row] : 0.0f)"
+            } else {
+                biasAdd = ""
+            }
             epilogueCode = """
                 for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
                     if (cT.is_valid_element(i)) {
                         auto coord = cT.get_multidimensional_index(i);
                         uint col = nCol + uint(coord[0]);
+                        uint row = mRow + uint(coord[1]);
+                        (void)col; (void)row;
                         float x = cT[i]\(biasAdd);
                         cT[i] = \(actExpr);
                     }
@@ -2743,6 +2766,11 @@ public final class CodeGenerator: @unchecked Sendable {
         } else {
             epilogueCode = ""
         }
+
+        // For NHWC: A = input [M, K], B = weights [K, N] -> C = A @ B
+        // For NCHW: A = weights [M, K], B = input [K, N] -> C = A @ B
+        let lhsPtr = isNHWC ? "A_ptr" : "B_ptr"
+        let rhsPtr = isNHWC ? "B_ptr" : "A_ptr"
 
         let source = """
         #include <metal_stdlib>
@@ -2768,9 +2796,9 @@ public final class CodeGenerator: @unchecked Sendable {
             constexpr int32_t N_DIM = \(N);
 
             tensor<device float, dextents<int32_t, 2>, tensor_inline> A(
-                A_ptr, dextents<int32_t, 2>{K_DIM, M_DIM});
+                \(lhsPtr), dextents<int32_t, 2>{K_DIM, M_DIM});
             tensor<device float, dextents<int32_t, 2>, tensor_inline> B(
-                B_ptr, dextents<int32_t, 2>{N_DIM, K_DIM});
+                \(rhsPtr), dextents<int32_t, 2>{N_DIM, K_DIM});
             tensor<device float, dextents<int32_t, 2>, tensor_inline> C(
                 C_ptr, dextents<int32_t, 2>{N_DIM, M_DIM});
 
@@ -9830,12 +9858,13 @@ public final class CodeGenerator: @unchecked Sendable {
                 // Use non-vectorized 1D dispatch to match the kernel
                 return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
             case .convolution:
-                // Pointwise 1x1 NHWC conv uses MPP cooperative-tensor 2D GEMM dispatch
+                // Pointwise 1x1 NHWC/NCHW conv uses MPP cooperative-tensor 2D GEMM dispatch
                 if let tuning = tuning, tuning.useSIMDGroups,
                    let tileM = tuning.tileM, let tileN = tuning.tileN,
                    outputShape.count == 4 {
-                    let M = outputShape[0] * outputShape[1] * outputShape[2]
-                    let N = outputShape[3]
+                    let isNCHW = attributes.convolutionDimensionNumbers?.outputFeatureDimension == 1
+                    let M = isNCHW ? outputShape[1] : (outputShape[0] * outputShape[1] * outputShape[2])
+                    let N = isNCHW ? (outputShape[2] * outputShape[3]) : outputShape[3]
                     let gridWidth = (N + tileN - 1) / tileN
                     let gridHeight = (M + tileM - 1) / tileM
                     let blockSize = tuning.blockSize ?? 128

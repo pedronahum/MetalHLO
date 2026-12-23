@@ -26,7 +26,10 @@ backend or as a standalone library for anything that emits StableHLO.
   end-to-end against JAX CPU on ResNet18 (**8.7× faster**), nanoGPT, and Flax models,
   and across **238/238 executed tests** in Tlaloc's `runtime-pjrt` device suite (MoE
   `chlo.ragged_dot`, paged attention, FP8/NVFP4 quantized paths, speculative decode,
-  remat training, and StableHLO token sampling).
+  remat training, and StableHLO token sampling). End-to-end through Tlaloc's Kotlin/JVM
+  PJRT stack, MetalHLO `-O3` runs **1.21× faster than MLX** geomean across all 65
+  1:1-matched benchmarks (winning all 8 categories at **99.3%** of native Swift speed,
+  with +2.1 µs median bridge overhead).
 
 Tested against **JAX 0.12.2**, **Flax 0.12.12**, and **optax 0.2.9** (Python 3.12+;
 `flax.linen` works out of the box, while upstream `flax 0.12.12`'s `nnx` imports the

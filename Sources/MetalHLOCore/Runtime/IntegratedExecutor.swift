@@ -1255,11 +1255,9 @@ public final class IntegratedExecutor: @unchecked Sendable {
         // Set pipeline state (Metal driver optimizes consecutive same-pipeline dispatches)
         encoder.setComputePipelineState(pipeline)
 
-        // Debug logging — when METALHLO_DEBUG_DISPATCH is set, log every
-        // kernel dispatch with the buffers and offsets it binds plus the
-        // grid/threadgroup geometry. Lets us cross-reference an in-flight
-        // GPU page fault to the offending dispatch.
-        let debugDispatch = ProcessInfo.processInfo.environment["METALHLO_DEBUG_DISPATCH"] != nil
+        // Debug logging — uses the cached `self.debugDispatch` flag (populated once
+        // in init) so the hot dispatch loop never copies POSIX `environ`.
+        let debugDispatch = self.debugDispatch
 
         // Bind all buffers and scalars
         for binding in bindings {

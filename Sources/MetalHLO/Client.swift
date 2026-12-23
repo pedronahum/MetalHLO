@@ -286,7 +286,21 @@ public final class Client: @unchecked Sendable {
                     (supportsMPP && Self.isFastPointwise1x1Conv(op, function: parsed.function))
                     || Self.isFastSmallSpatialConv(op, function: parsed.function)
                 }
-                if allCodegenConv {
+                // MPSGraph's conv/pad emitter does not support interior padding
+                // (used by conv_transpose2d), grouped/depthwise convs, batch groups,
+                // lhs dilation, window reversal, or non-4D (1D/3D) convs — keep
+                // those on the IntegratedExecutor codegen path which handles all of them.
+                let hasInteriorPad = parsed.function.operations.contains { op in
+                    op.kind == .pad && (op.attributes.padInterior?.contains(where: { $0 > 0 }) ?? false)
+                }
+                let allMPSGraphSafeConv = !hasInteriorPad && !convOps.isEmpty && convOps.allSatisfy { op in
+                    op.resultType.shape.count == 4
+                        && (op.attributes.featureGroupCount ?? 1) == 1
+                        && (op.attributes.batchGroupCount ?? 1) == 1
+                        && (op.attributes.lhsDilation ?? [1, 1]).allSatisfy { $0 == 1 }
+                        && !(op.attributes.windowReversal ?? []).contains(true)
+                }
+                if allCodegenConv || !allMPSGraphSafeConv {
                     return try compileGPUOnlyCodegen(mlir, config: config)
                 }
                 if !allowConvHeterogeneous {
@@ -326,8 +340,7 @@ public final class Client: @unchecked Sendable {
         }
         guard let inShape = shapeOf(op.operands[0]),
               let wShape = shapeOf(op.operands[1]),
-              inShape.count == 4, wShape.count == 4,
-              wShape[0] == 1, wShape[1] == 1 else { return false }
+              inShape.count == 4, wShape.count == 4 else { return false }
         let dn = op.attributes.convolutionDimensionNumbers
         let inBatch = dn?.inputBatchDimension ?? 0
         let inFeat = dn?.inputFeatureDimension ?? 3
@@ -338,9 +351,6 @@ public final class Client: @unchecked Sendable {
         let outBatch = dn?.outputBatchDimension ?? 0
         let outFeat = dn?.outputFeatureDimension ?? 3
         let outSpat = dn?.outputSpatialDimensions ?? [1, 2]
-        guard inBatch == 0, inSpat == [1, 2], inFeat == 3,
-              kSpat == [0, 1], kInFeat == 2, kOutFeat == 3,
-              outBatch == 0, outSpat == [1, 2], outFeat == 3 else { return false }
         let strides = op.attributes.windowStrides ?? [1, 1]
         let padding = op.attributes.convPadding ?? [[0, 0], [0, 0]]
         let rhsDil = op.attributes.rhsDilation ?? [1, 1]
@@ -350,10 +360,27 @@ public final class Client: @unchecked Sendable {
         guard strides == [1, 1], padding == [[0, 0], [0, 0]],
               rhsDil == [1, 1], lhsDil == [1, 1],
               fgc == 1, bgc == 1 else { return false }
-        let M = op.resultType.shape[0] * op.resultType.shape[1] * op.resultType.shape[2]
-        let K = inShape[3]
-        let N = op.resultType.shape[3]
-        return M >= 32 && K >= 16 && K % 16 == 0 && N >= 16
+        let isNHWC = inBatch == 0 && inSpat == [1, 2] && inFeat == 3
+            && kSpat == [0, 1] && kInFeat == 2 && kOutFeat == 3
+            && outBatch == 0 && outSpat == [1, 2] && outFeat == 3
+            && wShape[0] == 1 && wShape[1] == 1
+        let isNCHW = inBatch == 0 && inFeat == 1 && inSpat == [2, 3]
+            && kOutFeat == 0 && kInFeat == 1 && kSpat == [2, 3]
+            && outBatch == 0 && outFeat == 1 && outSpat == [2, 3]
+            && inShape[0] == 1 && wShape[2] == 1 && wShape[3] == 1
+        if isNHWC {
+            let M = op.resultType.shape[0] * op.resultType.shape[1] * op.resultType.shape[2]
+            let K = inShape[3]
+            let N = op.resultType.shape[3]
+            return M >= 32 && K >= 16 && K % 16 == 0 && N >= 16
+        }
+        if isNCHW {
+            let M = op.resultType.shape[1]
+            let K = inShape[1]
+            let N = op.resultType.shape[2] * op.resultType.shape[3]
+            return M >= 16 && K >= 16 && K % 16 == 0 && N >= 32
+        }
+        return false
     }
 
     /// Returns true if `op` is a small batch=1 NHWC fp32 spatial conv2d

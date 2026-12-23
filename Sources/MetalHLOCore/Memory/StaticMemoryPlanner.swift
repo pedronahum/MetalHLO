@@ -227,19 +227,30 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
         // 3. Identify direct outputs (computed return-value tensors that
         // can be written directly into caller-owned MTLBuffers without
         // passing through the unified buffer and host memcpy).
-        // Excludes: inputs, constants, reshapes, optimization_barriers (folded
-        // into zero-copy views of their source tensor), zero-size tensors, and
-        // f32 add-scatter outputs (which need pre-zeroed slots).
+        // Excludes: inputs, constants, view-folded reshapes, optimization_barriers
+        // (folded into zero-copy views of their source tensor), zero-size tensors,
+        // and f32 add-scatter outputs (which need pre-zeroed slots).
+        // Note: a reshape whose operand is a function input or constant is NOT
+        // folded into a view by CodeGenerator.tryGenerateReshapeView — it emits
+        // a real reshape kernel, so it IS eligible as a direct output.
+        let inputIDs = Set(function.inputs.map(\.name))
+        var constantIDs: Set<TensorID> = []
+        for op in function.operations where op.kind == .constant {
+            constantIDs.insert(op.result)
+        }
         var directOutputs: Set<TensorID> = []
         if config.excludeDirectOutputs {
             let returnSet = Set(function.returnValues)
             for op in function.operations {
                 guard returnSet.contains(op.result),
                       op.kind != .constant,
-                      op.kind != .reshape,
                       op.kind != .optimizationBarrier,
                       op.resultType.byteCount > 0,
                       !Self.needsZeroedSlot(op) else { continue }
+                if op.kind == .reshape {
+                    guard let src = op.operands.first,
+                          inputIDs.contains(src) || constantIDs.contains(src) else { continue }
+                }
                 directOutputs.insert(op.result)
             }
         }
@@ -247,10 +258,6 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
         // 3b. Identify zero-copy optimization_barrier results (every barrier
         // whose pass-through source is not a constant aliases its source at
         // runtime and needs 0 bytes of unified slab space).
-        var constantIDs: Set<TensorID> = []
-        for op in function.operations where op.kind == .constant {
-            constantIDs.insert(op.result)
-        }
         var zeroCopyBarriers: Set<TensorID> = []
         for op in function.operations where op.kind == .optimizationBarrier {
             let passIdx = op.attributes.axis ?? 0
