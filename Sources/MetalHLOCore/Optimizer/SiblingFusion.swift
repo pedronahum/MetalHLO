@@ -197,8 +197,13 @@ public final class SiblingFusion: @unchecked Sendable {
             ))
         }
 
-        // Sort by sibling count (prefer larger groups)
-        return groups.sorted { $0.siblings.count > $1.siblings.count }
+        // Sort deterministically: prefer larger groups, tie-break by producer index
+        return groups.sorted {
+            if $0.siblings.count != $1.siblings.count {
+                return $0.siblings.count > $1.siblings.count
+            }
+            return ($0.producerIndex ?? Int.max) < ($1.producerIndex ?? Int.max)
+        }
     }
 
     // MARK: - Fusion Region Creation
@@ -210,7 +215,16 @@ public final class SiblingFusion: @unchecked Sendable {
         useDefInfo: UseDefInfo
     ) -> [MultiOutputFusionRegion] {
         var regions: [MultiOutputFusionRegion] = []
-        var processedSiblings: Set<Int> = []
+        var usedIndices: Set<Int> = []
+
+        // Build map from tensor value name to defining operation index (-1 for function inputs)
+        var defIndex: [String: Int] = [:]
+        for input in function.inputs {
+            defIndex[input.name] = -1
+        }
+        for (idx, op) in function.operations.enumerated() {
+            defIndex[op.result] = idx
+        }
 
         for group in siblingGroups {
             // Skip if producer is not in this function (external input)
@@ -219,20 +233,36 @@ public final class SiblingFusion: @unchecked Sendable {
                 continue
             }
 
+            // Skip if producer is already part of another fusion region
+            guard !usedIndices.contains(producerIndex) else { continue }
+
             // Check if producer is fusible
             guard canFuseProducer(producerOp) else { continue }
 
-            // Select siblings that can be fused together
+            // Select siblings in original program order so any intra-sibling
+            // dependencies remain topologically valid when hoisted right after producer.
+            let orderedSiblings = group.siblings.sorted { $0.index < $1.index }
             var selectedSiblings: [(op: HLOOperation, index: Int)] = []
+            var selectedResults: Set<String> = [producerOp.result]
 
-            for sibling in group.siblings {
-                // Skip if already processed
-                if processedSiblings.contains(sibling.index) { continue }
+            for sibling in orderedSiblings {
+                // Skip if already processed or at/before producer
+                if usedIndices.contains(sibling.index) || sibling.index <= producerIndex { continue }
+
+                // Safety: hoisting `sibling` immediately after `producerIndex` is only
+                // valid in SSA topological order if all of its operands are already
+                // defined at or before `producerIndex` (or by an earlier selected sibling).
+                let operandsAvailableAtProducer = sibling.op.operands.allSatisfy { operand in
+                    if selectedResults.contains(operand) { return true }
+                    guard let dIdx = defIndex[operand] else { return true }
+                    return dIdx <= producerIndex
+                }
+                guard operandsAvailableAtProducer else { continue }
 
                 // Check if this sibling can join the group
                 if canAddSibling(sibling.op, to: selectedSiblings, sharedProducer: producerOp) {
                     selectedSiblings.append(sibling)
-                    processedSiblings.insert(sibling.index)
+                    selectedResults.insert(sibling.op.result)
 
                     // Limit the number of siblings
                     if selectedSiblings.count >= maxSiblings { break }
@@ -241,6 +271,9 @@ public final class SiblingFusion: @unchecked Sendable {
 
             // Create region if we have at least 2 siblings
             if selectedSiblings.count >= 2 {
+                usedIndices.insert(producerIndex)
+                for s in selectedSiblings { usedIndices.insert(s.index) }
+
                 // Compute external inputs
                 let externalInputs = computeExternalInputs(
                     producer: producerOp,

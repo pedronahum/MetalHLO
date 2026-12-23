@@ -570,7 +570,16 @@ final class CrossLayerFusionPassWrapper: OptimizationPass, @unchecked Sendable {
     let name = "cross-layer-fusion"
     let invalidates: Set<AnalysisType> = [.lifetimes, .patterns]
 
-    private let fusion = CrossLayerFusionPass()
+    // Disable block/residual/KV-cache custom_call emission in the compiler
+    // pipeline until dedicated end-to-end kernels and buffer bindings exist
+    // for those custom calls (otherwise they emit unhandled/mismatched custom_calls).
+    private let fusion: CrossLayerFusionPass = {
+        var cfg = CrossLayerFusionPass.Config()
+        cfg.enableBlockFusion = false
+        cfg.enableResidualChainFusion = false
+        cfg.enableKVCacheOptimization = false
+        return CrossLayerFusionPass(config: cfg)
+    }()
 
     func run(on function: HLOFunction, analysis: AnalysisResults) -> PassResult {
         let result = fusion.run(on: function)
@@ -660,8 +669,9 @@ final class AttentionFusionPass: OptimizationPass, @unchecked Sendable {
             // they must stay for the backward, fusion saves nothing there.
             // Detect that case (an intermediate consumed outside the pattern)
             // and skip; pure-forward (inference) attention still fuses.
-            let patternSet: Set<Int> = [qkMatmulIdx, softmaxIdx, rootIdx]
-            let intermediatesAreShared = [qkMatmulIdx, softmaxIdx].contains { idx in
+            let patternSet = Set(pattern.operationIndices)
+            let intermediatesAreShared = patternSet.contains { idx in
+                guard idx != rootIdx, idx < function.operations.count else { return false }
                 let result = function.operations[idx].result
                 return function.returnValues.contains(result)
                     || function.operations.enumerated().contains { (i, other) in
@@ -673,34 +683,71 @@ final class AttentionFusionPass: OptimizationPass, @unchecked Sendable {
             let qkMatmul = function.operations[qkMatmulIdx]
             let rootOp = function.operations[rootIdx]
 
-            // Get Q and K from the first matmul
+            // Build lookup for shapes & defining ops to validate Q, K, V layout.
+            var opByResult: [TensorID: HLOOperation] = [:]
+            for op in function.operations { opByResult[op.result] = op }
+            func shapeOf(_ tid: TensorID) -> [Int]? {
+                if let s = analysis.shapes[tid] { return s }
+                if let op = opByResult[tid] { return op.resultType.shape }
+                return function.inputs.first(where: { $0.name == tid })?.type.shape
+            }
+            func elemTypeOf(_ tid: TensorID) -> ElementType? {
+                if let t = analysis.elementTypes[tid] { return t }
+                if let op = opByResult[tid] { return op.resultType.elementType }
+                return function.inputs.first(where: { $0.name == tid })?.type.elementType
+            }
+
+            // Get Q and K from the first matmul.
+            // Unwrap explicit `transpose(K, [0, 1, 3, 2])` when Q·Kᵀ contracts [3]x[2]
+            // so the fused kernel always receives K in [B, H, S, D] layout.
             guard qkMatmul.operands.count >= 2 else { continue }
             let q = qkMatmul.operands[0]
-            let k = qkMatmul.operands[1]
+            var k = qkMatmul.operands[1]
+            let dn = qkMatmul.attributes.dotDimensionNumbers
+            let rhsContract = dn?.rhsContractingDimensions ?? [2]
+            if rhsContract == [2],
+               let kDef = opByResult[k],
+               kDef.kind == .transpose,
+               kDef.operands.count == 1,
+               kDef.attributes.dimensions == [0, 1, 3, 2] {
+                k = kDef.operands[0]
+            } else if rhsContract != [3] {
+                // Unsupported K layout (e.g. already pre-transposed without an explicit transpose)
+                continue
+            }
 
             // Get V from the root matmul (second operand)
             guard rootOp.operands.count >= 2 else { continue }
             let v = rootOp.operands[1]
 
-            // Compute scale from head dimension if available
-            let scale: Float
-            if let headDim = pattern.metadata.headDim {
-                scale = 1.0 / Float(headDim).squareRoot()
-            } else {
-                scale = 1.0
-            }
+            // Strictly validate 4D self-attention [B, H, S, D] fp32 shapes.
+            guard let qShape = shapeOf(q),
+                  let kShape = shapeOf(k),
+                  let vShape = shapeOf(v),
+                  qShape.count == 4, qShape == kShape, qShape == vShape,
+                  elemTypeOf(q) == .float32,
+                  elemTypeOf(k) == .float32,
+                  elemTypeOf(v) == .float32,
+                  rootOp.resultType.elementType == .float32,
+                  rootOp.resultType.shape == qShape else { continue }
+
+            let numHeads = qShape[1]
+            let headDim = qShape[3]
+            guard headDim <= 128 else { continue }
+
+            // Use exact scale extracted from the IR (never blindly guess 1/sqrt(d)).
+            let scale: Float = pattern.metadata.scale ?? 1.0
 
             // Build backend config JSON. is_causal MUST be carried so the
             // lowering applies the causal mask; num_heads/head_dim are needed by
-            // the Metal codegen path's per-head stride (defaults to 1 head and
-            // mis-strides multi-head attention otherwise).
-            var configDict: [String: Any] = [
+            // the Metal codegen path's per-head stride.
+            let configDict: [String: Any] = [
                 "scale": scale,
                 "is_causal": pattern.metadata.causalMask ?? false,
                 "has_mask": false,
+                "num_heads": numHeads,
+                "head_dim": headDim,
             ]
-            if let h = pattern.metadata.numHeads { configDict["num_heads"] = h }
-            if let d = pattern.metadata.headDim { configDict["head_dim"] = d }
             let backendConfig = (try? JSONSerialization.data(withJSONObject: configDict))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
 
@@ -754,113 +801,73 @@ final class FFNFusionPass: OptimizationPass, @unchecked Sendable {
     let invalidates: Set<AnalysisType> = [.lifetimes, .patterns]
 
     func run(on function: HLOFunction, analysis: AnalysisResults) -> PassResult {
-        let ffnPatterns = analysis.patterns.filter { $0.type == .ffn || $0.type == .gatedFFN }
+        let ffnPatterns = analysis.patterns.filter { $0.type == .ffn }
         if ffnPatterns.isEmpty {
             return .unchanged(function)
         }
 
         var newOperations = function.operations
-        var opsToRemove = Set<Int>()
         var changed = false
 
-        // Build op index map for looking up defining operations
-        var opByResult: [TensorID: (op: HLOOperation, index: Int)] = [:]
-        for (index, op) in function.operations.enumerated() {
-            opByResult[op.result] = (op, index)
-        }
-
         for pattern in ffnPatterns {
-            // FFN pattern has: [upMatmulIdx, activationIdx, downMatmulIdx (root)]
+            // Pattern operationIndices starts with [upMatmulIdx, actIdx, downMatmulIdx, ...]
             guard pattern.operationIndices.count >= 3 else { continue }
 
             let upMatmulIdx = pattern.operationIndices[0]
-            let activationIdx = pattern.operationIndices[1]
-            let rootIdx = pattern.rootIndex  // down projection matmul
+            let downMatmulIdx = pattern.operationIndices[2]
+            let rootIdx = pattern.rootIndex
 
             guard upMatmulIdx < function.operations.count,
-                  activationIdx < function.operations.count,
+                  downMatmulIdx < function.operations.count,
                   rootIdx < function.operations.count else { continue }
 
             let upMatmul = function.operations[upMatmulIdx]
-            let activationOp = function.operations[activationIdx]
-            let downMatmul = function.operations[rootIdx]
+            let downMatmul = function.operations[downMatmulIdx]
+            let rootOp = function.operations[rootIdx]
 
-            // Extract operands
             guard upMatmul.operands.count >= 2,
                   downMatmul.operands.count >= 2 else { continue }
 
-            let input = upMatmul.operands[0]      // Input to FFN
-            let upWeight = upMatmul.operands[1]   // Up projection weight
-            let downWeight = downMatmul.operands[1]  // Down projection weight
+            let input = upMatmul.operands[0]
+            let upWeight = upMatmul.operands[1]
+            let downWeight = downMatmul.operands[1]
 
-            // Determine activation type from the activation operation
-            let activationType: String
-            switch activationOp.kind {
-            case .tanh:
-                activationType = "tanh"
-            case .logistic:
-                activationType = "sigmoid"
-            case .customCall:
-                if let targetName = activationOp.attributes.callTargetName {
-                    if targetName.contains("gelu") {
-                        activationType = "gelu"
-                    } else if targetName.contains("silu") {
-                        activationType = "silu"
-                    } else if targetName.contains("relu") {
-                        activationType = "relu"
-                    } else {
-                        activationType = "gelu"  // Default
-                    }
-                } else {
-                    activationType = "gelu"
-                }
-            default:
-                activationType = "gelu"  // Default activation
-            }
-
-            // Get hidden dimension from metadata if available
+            let activationType = pattern.metadata.activation ?? "relu"
             let hiddenDim = pattern.metadata.hiddenDim ?? 0
+            let intermediateDim = upMatmul.resultType.shape.last ?? 0
 
-            // Build backend config JSON
+            // Operands: [input, upWeight, downWeight, (optional bias1), (optional bias2)]
+            var operands: [TensorID] = [input, upWeight, downWeight]
+            let hasBias1 = pattern.metadata.bias1Tensor != nil
+            let hasBias2 = pattern.metadata.bias2Tensor != nil
+            if let b1 = pattern.metadata.bias1Tensor { operands.append(b1) }
+            if let b2 = pattern.metadata.bias2Tensor { operands.append(b2) }
+
             let configDict: [String: Any] = [
                 "activation": activationType,
                 "hidden_dim": hiddenDim,
-                "is_gated": pattern.type == .gatedFFN
+                "intermediate_dim": intermediateDim,
+                "is_gated": false,
+                "has_bias1": hasBias1,
+                "has_bias2": hasBias2,
             ]
             let backendConfig = (try? JSONSerialization.data(withJSONObject: configDict))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
 
-            // Create custom_call attributes
             var attrs = HLOAttributes()
             attrs.callTargetName = "fused_ffn"
             attrs.backendConfig = backendConfig
 
-            // Create the fused operation
-            // Operands: [input, up_weight, down_weight]
             let fusedOp = HLOOperation(
-                result: downMatmul.result,
+                result: rootOp.result,
                 kind: .customCall,
-                operands: [input, upWeight, downWeight],
-                resultType: downMatmul.resultType,
+                operands: operands,
+                resultType: rootOp.resultType,
                 attributes: attrs
             )
 
-            // Replace the root operation with the fused one
+            // Replace only the root op; final-dce cleanly removes all dead intermediates.
             newOperations[rootIdx] = fusedOp
-
-            // Mark intermediate operations for removal, but only if their results
-            // aren't used by operations outside the pattern
-            let patternIndexSet: Set<Int> = [upMatmulIdx, activationIdx, rootIdx]
-            for idx in [upMatmulIdx, activationIdx] {
-                let result = function.operations[idx].result
-                let hasExternalUse = function.operations.enumerated().contains { (i, otherOp) in
-                    !patternIndexSet.contains(i) && otherOp.operands.contains(result)
-                }
-                let isReturnValue = function.returnValues.contains(result)
-                if !hasExternalUse && !isReturnValue {
-                    opsToRemove.insert(idx)
-                }
-            }
             changed = true
         }
 
@@ -868,16 +875,11 @@ final class FFNFusionPass: OptimizationPass, @unchecked Sendable {
             return .unchanged(function)
         }
 
-        // Filter out removed operations
-        let filteredOps = newOperations.enumerated()
-            .filter { !opsToRemove.contains($0.offset) }
-            .map { $0.element }
-
         let newFunction = HLOFunction(
             name: function.name,
             inputs: function.inputs,
             outputTypes: function.outputTypes,
-            operations: filteredOps,
+            operations: newOperations,
             returnValues: function.returnValues
         )
 
@@ -885,7 +887,6 @@ final class FFNFusionPass: OptimizationPass, @unchecked Sendable {
             function: newFunction,
             changed: true,
             stats: [
-                "operationsRemoved": opsToRemove.count,
                 "operationsFused": ffnPatterns.count
             ]
         )
@@ -1372,12 +1373,12 @@ final class ConvBiasActFusionPass: OptimizationPass, @unchecked Sendable {
             }
             guard let conv = convOp else { continue }
 
-            // Operands: input, weights, [bias]. We feed the unbroadcast bias —
-            // MPSGraph's addition broadcasts per-channel along NHWC's C dim
-            // automatically when shapes match the convention.
+            // Operands: input, weights, [bias]. Prefer the validated 1D bias
+            // from pattern metadata; fall back to scanning broadcastInDim.
             var operands: [TensorID] = [conv.operands[0], conv.operands[1]]
-            if let bbc = biasBroadcastOp, !bbc.operands.isEmpty {
-                operands.append(bbc.operands[0])
+            let bias1D: TensorID? = pattern.metadata.inputTensor ?? biasBroadcastOp?.operands.first
+            if let b1d = bias1D {
+                operands.append(b1d)
             }
 
             let activation = pattern.metadata.activation ?? "none"
@@ -1386,7 +1387,7 @@ final class ConvBiasActFusionPass: OptimizationPass, @unchecked Sendable {
             // dilation) so the handler / codegen can rebuild the descriptor.
             var attrs = conv.attributes
             attrs.callTargetName = FusedConvBiasActHandler.targetName
-            attrs.backendConfig = "{\"activation\": \"\(activation)\", \"has_bias\": \(biasBroadcastOp != nil)}"
+            attrs.backendConfig = "{\"activation\": \"\(activation)\", \"has_bias\": \(bias1D != nil)}"
 
             let fusedOp = HLOOperation(
                 result: rootOp.result,
@@ -1396,21 +1397,8 @@ final class ConvBiasActFusionPass: OptimizationPass, @unchecked Sendable {
                 attributes: attrs
             )
 
+            // Replace only the root op; final-dce cleanly removes all dead intermediates.
             newOperations[rootIdx] = fusedOp
-
-            // Remove the conv, broadcast, add, and (if present) activation ops
-            // — all of which are subsumed by the fused custom call.
-            let patternIndexSet = Set(pattern.operationIndices)
-            for idx in pattern.operationIndices where idx != rootIdx {
-                let result = function.operations[idx].result
-                let hasExternalUse = function.operations.enumerated().contains { (i, otherOp) in
-                    !patternIndexSet.contains(i) && otherOp.operands.contains(result)
-                }
-                let isReturnValue = function.returnValues.contains(result)
-                if !hasExternalUse && !isReturnValue {
-                    opsToRemove.insert(idx)
-                }
-            }
             changed = true
         }
 
@@ -1418,15 +1406,11 @@ final class ConvBiasActFusionPass: OptimizationPass, @unchecked Sendable {
             return .unchanged(function)
         }
 
-        let filteredOps = newOperations.enumerated()
-            .filter { !opsToRemove.contains($0.offset) }
-            .map { $0.element }
-
         let newFunction = HLOFunction(
             name: function.name,
             inputs: function.inputs,
             outputTypes: function.outputTypes,
-            operations: filteredOps,
+            operations: newOperations,
             returnValues: function.returnValues
         )
 
@@ -1434,7 +1418,6 @@ final class ConvBiasActFusionPass: OptimizationPass, @unchecked Sendable {
             function: newFunction,
             changed: true,
             stats: [
-                "operationsRemoved": opsToRemove.count,
                 "operationsFused": convPatterns.count
             ]
         )

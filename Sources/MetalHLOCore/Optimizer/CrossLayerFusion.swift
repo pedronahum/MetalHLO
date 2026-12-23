@@ -722,8 +722,12 @@ public final class CrossLayerFusionPass: @unchecked Sendable {
 
     private func replaceOperations(_ indices: [Int], with newOp: HLOOperation, in function: HLOFunction) -> HLOFunction {
         let indexSet = Set(indices)
+        let lastReplacedResult = indices.max().flatMap { idx in
+            idx < function.operations.count ? function.operations[idx].result : nil
+        }
 
-        // Keep operations not in the fusion set
+        // Keep operations not in the fusion set, rewiring references to the
+        // replaced region's final output to `newOp.result`.
         var newOperations: [HLOOperation] = []
         var insertionDone = false
 
@@ -736,8 +740,23 @@ public final class CrossLayerFusionPass: @unchecked Sendable {
                 }
                 // Skip the replaced operation
             } else {
-                newOperations.append(op)
+                if let oldRes = lastReplacedResult, op.operands.contains(oldRes) {
+                    let updatedOperands = op.operands.map { $0 == oldRes ? newOp.result : $0 }
+                    newOperations.append(HLOOperation(
+                        result: op.result,
+                        kind: op.kind,
+                        operands: updatedOperands,
+                        resultType: op.resultType,
+                        attributes: op.attributes
+                    ))
+                } else {
+                    newOperations.append(op)
+                }
             }
+        }
+
+        let updatedReturns = function.returnValues.map { ret in
+            ret == lastReplacedResult ? newOp.result : ret
         }
 
         return HLOFunction(
@@ -745,7 +764,7 @@ public final class CrossLayerFusionPass: @unchecked Sendable {
             inputs: function.inputs,
             outputTypes: function.outputTypes,
             operations: newOperations,
-            returnValues: function.returnValues
+            returnValues: updatedReturns
         )
     }
 }

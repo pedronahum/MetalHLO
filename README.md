@@ -8,21 +8,25 @@ programs on Apple Silicon GPUs. It ships Swift, C, and
 backend or as a standalone library for anything that emits StableHLO.
 
 - **JAX backend** via the standard PJRT plugin — `import jax` runs on the Apple GPU.
-- **Three execution backends** — MPSGraph (broad compatibility), custom Metal kernels
-  (peak performance), and heterogeneous GPU+ANE+CPU (parallel execution across all three
-  compute units that share unified memory).
-- **XLA-style optimizer** — simplification, canonicalization, and pattern fusion
-  (attention, FFN, LayerNorm, GELU, softmax) at O0–O3.
+- **Three execution backends** — MPSGraph (broad compatibility), custom Metal / Metal 4
+  MPP kernels (peak performance — **1.32× geomean faster than MLX** across 65 benchmarks at
+  `-O3` on Apple M5 Pro, winning all 8 categories), and heterogeneous GPU+ANE+CPU (parallel
+  execution across all three compute units sharing unified memory).
+- **XLA-style optimizer (O0–O3)** — simplification, canonicalization, producer-consumer
+  fusion, MatMul/Conv epilogue fusion, register-resident FlashAttention-2, and memory-aware
+  scheduling.
 - **Training support** — full forward and backward passes; verified end-to-end against
-  JAX CPU on ResNet18, nanoGPT, and Flax models.
+  JAX CPU on ResNet18 (**8.7× faster**), nanoGPT, and Flax models.
 
 Tested against **JAX 0.10.0** and **Flax 0.12.7** with optax 0.2.8.
 
 ## Requirements
 
-- **macOS** 14.0+ (Sonoma); macOS 26+ for the MetalPerformancePrimitives matmul path
+- **macOS** 14.0+ (Sonoma); **macOS 26+** (Apple9+ GPU) for Metal 4
+  `MetalPerformancePrimitives` (MPP) cooperative-tensor GEMM, FlashAttention-2, and
+  implicit-GEMM Conv2D kernels
 - **Swift** 6.0+, **Xcode** 15.0+
-- **Apple Silicon** (M1/M2/M3/M4/M5)
+- **Apple Silicon** (M1 / M2 / M3 / M4 / M5)
 
 ## Installation
 
@@ -43,11 +47,19 @@ dependencies: [
 git clone https://github.com/pedronahum/MetalHLO.git
 cd MetalHLO
 swift build
-swift test
+swift test --no-parallel
 
 # Build the PJRT plugin for JAX integration
 swift build -c release --product PJRTMetalHLO
+
+# Build and run the MetalHLO vs MLX benchmark suite
+swift build -c release --product mlx-comparison
+.build/release/mlx-comparison -O3
 ```
+
+> **Note (Xcode 27+):** If `swift build` / `swift test` hits a Metal library compilation
+> issue with SwiftPM's default SwiftBuild driver on MLX's `.metal` targets, pass
+> `--build-system native`.
 
 ### JAX backend
 
@@ -150,21 +162,22 @@ MetalHLO is a fully-functional JAX backend. Each row links to the test that exer
 
 ## Optimization Levels
 
-| Level | Description | Use Case |
-|-------|-------------|----------|
-| **O0** | No optimization | Debugging, fastest compilation |
-| **O1** | Algebraic simplification, DCE, constant folding | Quick iteration |
-| **O2** (default) | + shape canonicalization, CSE, pattern fusion (softmax/GELU/LayerNorm/attention), producer-consumer fusion | Production |
-| **O3** | + multi-iteration, sibling/horizontal/cross-layer fusion, layout optimization — **experimental** | See note below |
+| Level | Passes Enabled | Use Case |
+|-------|----------------|----------|
+| **O0** | None (direct lowering) | Debugging, fastest compilation |
+| **O1** | Constant folding, algebraic simplification, DCE, `dot_general` layout canonicalization | Quick iteration |
+| **O2** *(default)* | O1 + CSE, shape canonicalization (reshape/transpose/broadcast), producer-consumer elementwise fusion, LayerNorm/RMSNorm/BatchNorm fusion, softmax fusion, MatMul+Bias+Activation epilogue fusion (MPP cooperative tensor & `M=1` GEMV), transpose folding | General production |
+| **O3** *(aggressive)* | O2 + register-resident Metal 4 MPP TF32 FlashAttention-2 (`attention-fusion`), fused Conv2D+Bias+Activation MPP/simdgroup epilogues (`conv-bias-act-fusion`), single-pass tiled MPP FFN (`ffn-fusion` for large-batch small-output MLPs), vectorized `float4` GELU/SiLU (`gelu-fusion`), sibling fusion, copy elimination, and memory-aware scheduling | Maximum inference throughput |
 
-> **⚠️ O3 is experimental and under repair.** Its pattern-fusion stack has known
-> correctness/stability bugs (a fused-attention kernel that drops the causal mask, a
-> fusedGELU binding crash, an incomplete cross-layer residual fusion). Requesting `-O3`
-> transparently falls back to `-O2` with a one-time warning. Set `METALHLO_ALLOW_O3=1`
-> to force the real O3 (may crash or miscompile). **Use O2 for production.**
+All four optimization levels pass the full 1,314-test suite (including strict O3-vs-O0
+and O3-vs-MPSGraph numerical verification in
+[O3CorrectnessTests.swift](Tests/MetalHLOTests/O3CorrectnessTests.swift)). Pure-forward
+guards on `attention-fusion`, `gelu-fusion`, `conv-bias-act-fusion`, and `ffn-fusion`
+automatically preserve intermediate activations needed by reverse-mode autodiff in
+training graphs.
 
-The pipeline runs in phases — Simplification → Canonicalization → Pattern Fusion →
-Generic Fusion → Layout & Scheduling → Metal kernel generation.
+The pipeline runs in phases:
+**Simplification → Canonicalization → Pattern Fusion → Generic Fusion → Cross-Layer → Layout & Scheduling → Cleanup → Metal Kernel Codegen**.
 
 ## Architecture
 
@@ -226,7 +239,7 @@ workloads need.
 | **Constants** | constant, iota |
 | **Quantization** | uniform_quantize, uniform_dequantize |
 | **Complex** | complex, real, imag |
-| **Custom calls** | fused attention / depth-attention / layer_norm / rms_norm / matmul-bias-activation / softmax / gelu / rope |
+| **Custom calls** | fused attention (FlashAttention-2) / depth-attention / layer_norm / rms_norm / matmul-bias-activation / conv-bias-activation / ffn / softmax / gelu / rope |
 
 **Linear algebra.** The dense `jnp.linalg` / `jax.scipy.linalg` surface is reachable
 end-to-end: JAX-CPU lowers to LAPACK FFI `custom_call`s, which the parser decodes and
@@ -242,34 +255,43 @@ JAX-CPU itself calls). Verified against JAX CPU by reconstruction.
 
 ## Performance
 
-Two campaigns, full data in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**:
+### MetalHLO vs MLX (Apple M5 Pro, 48 GB, macOS 26.6.2)
 
-- **Multi-backend (M1)** — across MetalHLO's own backends, Metal kernels beat MPSGraph
-  1.2–3.4× on element-wise ops, batch norm, transpose/reshape, and MLP/FFN inference;
-  MPSGraph stays ahead on large GEMMs, convolutions, layer norm, and training.
-- **vs MLX (M5 Pro)** — at -O3 with `METALHLO_MATMUL_TF32=1`, all 5 model_mlp benchmarks
-  beat MLX (FFN fusion, up to 4.63×), normalization reaches parity, and GEMM 4096² hits
-  0.91× via the MetalPerformancePrimitives matrix coprocessor. Attention auto-routes to
-  MPSGraph's native `scaledDotProductAttention` and now **beats MLX on all four ATTN
-  benchmarks** (1.0–1.76×, model_transformer 0.69×→0.97×). Reductions are now ~0.85× geomean — global
-  (0.27×→0.69×, 2-stage split) and column (0.48×→0.71×, coalesced kernel) reductions were
-  both fixed. Convolution is at parity (~0.95×, wins 5/8): any conv-containing graph
-  auto-routes to Apple's `MPSCNNConvolution` (the path that trains ResNet18 at 8.7×), so the
-  naive codegen conv kernel is only reached via `METALHLO_CONV_MPSGRAPH=0`.
+Measured with the Release `mlx-comparison` suite (65 benchmarks across 8 categories,
+10 warmup + 50 timed iterations per benchmark). MetalHLO beats MLX in **all 8 categories**
+at both `-O2` and `-O3`, and `-O3` improves overall geomean speedup from **1.26× → 1.32×**
+(and average from **1.48× → 1.55×**) with zero regressions vs `-O2`:
 
-**End-to-end training vs JAX CPU (M5 Pro):**
+| Category | Count | `-O2` vs MLX (geomean) | `-O3` vs MLX (geomean) | Key `-O3` Kernels / Highlights |
+|----------|------:|-----------------------:|-----------------------:|--------------------------------|
+| **Normalization** (`LayerNorm`) | 4 | **2.43×** (4/4) | **2.45×** (4/4) | SIMD-per-row fused LayerNorm (up to **5.47×** on `NORM-LN-004`) |
+| **Model MLP** (`2–4L`, `FFN`) | 5 | **1.69×** (3/5) | **1.81×** (3/5) | MPP cooperative-tensor `MatMul+Bias+Act` & `M=1` GEMV epilogues (**14.38×** on `768→3072→768` FFN) |
+| **Model Transformer** (`Attn`, `Softmax`) | 5 | **1.05×** (3/5) | **1.55×** (5/5) | Register-resident Metal 4 MPP TF32 FlashAttention-2 (**1.38×–1.88×** across `ATTN-001..004`, **1.45×–1.74× faster than `-O2`**) |
+| **Convolution** (`Conv2D`, `Conv+Bias+ReLU`) | 8 | **1.28×** (8/8) | **1.28×** (8/8) | MPP TF32 / `simdgroup_float8x8` implicit-GEMM Conv2D + fused in-register Bias+ReLU (**1.41×** on `CONV-008`) |
+| **Arithmetic** (binary, unary, broadcast) | 17 | **1.19×** (17/17) | **1.21×** (15/17) | Vectorized `float4` elementwise & fused chains (up to **3.80×** on `ARITH-B-003`) |
+| **Matrix** (`GEMM`, batched, transpose, reshape) | 16 | **1.21×** (16/16) | **1.20×** (15/16) | NAX / MPP TF32 GEMM (`4096²` at **1.01×** MLX), `float4` batched GEMM & transpose |
+| **Indexing** (`slice`, `gather`, `pad`, `concat`) | 4 | **1.13×** (4/4) | **1.18×** (4/4) | Zero-alloc buffer cache + custom Metal indexing kernels |
+| **Reduction** (`sum`, `max`, global/row/col) | 6 | **1.04×** (5/6) | **1.07×** (5/6) | 2-stage split global reduction, coalesced column reduction, `float4` row reduction |
+| **Overall** | **65** | **1.26×** (60/65, 1.48× avg) | **1.32×** (59/65, 1.55× avg) | **All 8/8 categories beat MLX** |
 
-- **ResNet18 / CIFAR-10** (batch 256, fp32, Adam, Flax NNX) — **0.276 s/step vs 2.40 s on
-  JAX CPU = 8.7×**, three runs at zero variance. Loss tracks the CPU reference (1.729 vs
-  1.725 at step 30). See [the benchmark](Examples/Benchmarks/resnet_cifar10).
-- **nanoGPT** (6L/384d, batch 16, seq 256) — 74.4 ms/step; here the yardstick is MLX
-  (59.5 ms, 1.25×) rather than CPU, since GPU-busy (~60.8 ms) already ≈ MLX's entire step.
-  The residual is host overhead, bounded by reverse-mode autodiff making forward activations
-  multi-use. Full investigation in
+### End-to-End Training & Multi-Backend Campaigns
+
+Full historical and architecture benchmarks are in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**:
+
+- **ResNet18 / CIFAR-10** (batch 256, fp32, Adam, Flax NNX, M5 Pro) — **0.276 s/step vs
+  2.40 s on JAX CPU = 8.7×**, three runs at zero variance. Loss tracks the CPU reference
+  (1.729 vs 1.725 at step 30). See [the benchmark](Examples/Benchmarks/resnet_cifar10).
+- **nanoGPT** (6L/384d, batch 16, seq 256, M5 Pro) — 74.4 ms/step vs MLX 59.5 ms (1.25×),
+  where GPU-busy (~60.8 ms) already matches MLX's entire step; the residual is host
+  dispatch overhead on reverse-mode autodiff graphs. See
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md#end-to-end-training-gap-nanogpt--investigation-status).
+- **Multi-backend (M1)** — across MetalHLO's own backends, custom Metal kernels beat
+  MPSGraph 1.2–3.4× on element-wise ops, batch norm, transpose/reshape, and MLP/FFN
+  inference; MPSGraph remains available for broad op coverage and large-batch training.
 
-**Tips:** reuse executables (compile once, execute many), batch inputs to amortize launch
-overhead, enable caching, and profile with `executeWithTiming()`.
+**Performance tips:** reuse compiled executables (compile once, execute many), use
+`-O3` (`.release`) for inference workloads with attention / Conv+Bias+Act / MLP patterns,
+enable caching, and profile with `executeWithTiming()`.
 
 ## Limitations
 
@@ -315,16 +337,21 @@ active investigation.
 ## Testing
 
 ```bash
-swift test --filter 'MetalHLOCoreTests'   # core compiler/optimizer (~764 tests)
-swift test                                # full suite
-swift test --no-parallel                  # most reliable (avoids GPU resource contention)
+swift test --no-parallel                                # full suite (1,314 tests across 179 suites)
+swift test --filter 'MetalHLOCoreTests' --no-parallel   # core compiler/optimizer (791 tests)
+swift test --filter 'O3CorrectnessTests' --no-parallel  # O3 fused-kernel numerical verification
 ```
 
 | Target | Description | Tests |
-|--------|-------------|-------|
-| `MetalHLOCoreTests` | Core compiler and optimizer | ~764 |
-| `MetalHLOTests` | Integration and conformance | ~400+ |
-| `PJRTMetalHLOTests` | PJRT plugin API and execution | 10 |
+|--------|-------------|------:|
+| `MetalHLOCoreTests` | Core parser, optimizer passes, codegen, and runtime | 791 |
+| `MetalHLOTests` | End-to-end integration, O0–O3 correctness, and StableHLO conformance | 445 |
+| `ANERuntimeTests` | Apple Neural Engine runtime & heterogeneous partitioning | 66 |
+| `PJRTMetalHLOTests` | PJRT C API plugin lifecycle and execution | 12 |
+| **Total** | **179 test suites** | **1,314** |
+
+> Passing `--no-parallel` is recommended to avoid concurrent Metal GPU contention during
+> test execution.
 
 **StableHLO conformance:** 191 of 277 official interpreter tests pass, 0 fail, 86 skipped
 for fundamental MPS/Metal limitations (complex types, small/large integers, integer

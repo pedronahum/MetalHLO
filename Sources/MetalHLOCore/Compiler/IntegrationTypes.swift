@@ -216,6 +216,13 @@ public struct PatternMetadata: Sendable {
     /// the integer rootIndex goes stale across passes.
     public var outputTensor: TensorID?
 
+    /// Optional explicit 1D bias tensors for FFN fusion (up-proj bias and down-proj bias).
+    public var bias1Tensor: TensorID?
+    public var bias2Tensor: TensorID?
+
+    /// Explicit scalar attention scale extracted from the IR (e.g. 1/sqrt(d_k)).
+    public var scale: Float?
+
     public init(
         numHeads: Int? = nil,
         headDim: Int? = nil,
@@ -227,7 +234,10 @@ public struct PatternMetadata: Sendable {
         inputTensor: TensorID? = nil,
         gammaTensor: TensorID? = nil,
         betaTensor: TensorID? = nil,
-        outputTensor: TensorID? = nil
+        outputTensor: TensorID? = nil,
+        bias1Tensor: TensorID? = nil,
+        bias2Tensor: TensorID? = nil,
+        scale: Float? = nil
     ) {
         self.outputTensor = outputTensor
         self.numHeads = numHeads
@@ -240,6 +250,9 @@ public struct PatternMetadata: Sendable {
         self.inputTensor = inputTensor
         self.gammaTensor = gammaTensor
         self.betaTensor = betaTensor
+        self.bias1Tensor = bias1Tensor
+        self.bias2Tensor = bias2Tensor
+        self.scale = scale
     }
 }
 
@@ -482,12 +495,23 @@ public struct FFNConfig: Sendable, Hashable {
     public var intermediateDim: Int
     public var activation: ActivationType
     public var isGated: Bool
+    public var hasBias1: Bool
+    public var hasBias2: Bool
 
-    public init(hiddenDim: Int, intermediateDim: Int, activation: ActivationType = .gelu, isGated: Bool = false) {
+    public init(
+        hiddenDim: Int,
+        intermediateDim: Int,
+        activation: ActivationType = .gelu,
+        isGated: Bool = false,
+        hasBias1: Bool = false,
+        hasBias2: Bool = false
+    ) {
         self.hiddenDim = hiddenDim
         self.intermediateDim = intermediateDim
         self.activation = activation
         self.isGated = isGated
+        self.hasBias1 = hasBias1
+        self.hasBias2 = hasBias2
     }
 }
 
@@ -752,14 +776,19 @@ public struct FusedOp: Sendable {
         case FusedFFNHandler.targetName:
             // Parse FFN configuration
             let hiddenDim = (config["hidden_dim"] as? Int) ?? 0
+            let intermediateDim = (config["intermediate_dim"] as? Int) ?? (hiddenDim * 4)
             let activationStr = (config["activation"] as? String) ?? "gelu"
             let isGated = (config["is_gated"] as? Bool) ?? false
+            let hasBias1 = (config["has_bias1"] as? Bool) ?? false
+            let hasBias2 = (config["has_bias2"] as? Bool) ?? false
             let activation = ActivationType(rawValue: activationStr) ?? .gelu
             return .fusedFFN(FFNConfig(
                 hiddenDim: hiddenDim,
-                intermediateDim: hiddenDim * 4,  // Default intermediate ratio
+                intermediateDim: intermediateDim,
                 activation: activation,
-                isGated: isGated
+                isGated: isGated,
+                hasBias1: hasBias1,
+                hasBias2: hasBias2
             ))
 
         default:

@@ -437,6 +437,33 @@ public final class Analyzer: @unchecked Sendable {
             useCount[retVal, default: 0] += 1
         }
 
+        // Helper: check if `tid` is a constant 0.0 (peeling broadcast_in_dim / reshape).
+        func isZeroScalarOrSplat(_ tid: TensorID) -> Bool {
+            var cur = tid
+            for _ in 0..<3 {
+                guard let def = definingOps[cur] else { return false }
+                if def.op.kind == .constant, let cv = def.op.attributes.constantValue {
+                    switch cv {
+                    case .scalar(let v), .splat(let v, _): return v == 0.0
+                    case .dense(let vs, _): return !vs.isEmpty && vs.allSatisfy { $0 == 0.0 }
+                    default: return false
+                    }
+                }
+                if (def.op.kind == .broadcastInDim || def.op.kind == .reshape),
+                   let first = def.op.operands.first {
+                    cur = first
+                } else {
+                    return false
+                }
+            }
+            return false
+        }
+
+        func shapeOf(_ tid: TensorID) -> [Int]? {
+            if let d = definingOps[tid] { return d.op.resultType.shape }
+            return function.inputs.first(where: { $0.name == tid })?.type.shape
+        }
+
         var patterns: [DetectedPattern] = []
 
         for (convIdx, convOp) in function.operations.enumerated() {
@@ -458,31 +485,45 @@ public final class Analyzer: @unchecked Sendable {
             else if addOp.operands[1] == convOp.result { biasOperand = addOp.operands[0] }
             else { continue }
 
-            // Bias should come from a broadcast_in_dim of a 1-D tensor (per-channel).
+            // Bias must come from a broadcast_in_dim of a 1-D per-output-channel tensor.
             guard let biasDef = definingOps[biasOperand],
-                  biasDef.op.kind == .broadcastInDim else { continue }
+                  biasDef.op.kind == .broadcastInDim,
+                  biasDef.op.operands.count == 1 else { continue }
+            let outFeatureDim = convOp.attributes.convolutionDimensionNumbers?.outputFeatureDimension
+                ?? (convOp.resultType.shape.count - 1)
+            guard biasDef.op.attributes.dimensions == [outFeatureDim] else { continue }
+            let bias1D = biasDef.op.operands[0]
+            guard let biasShape = shapeOf(bias1D),
+                  outFeatureDim >= 0 && outFeatureDim < convOp.resultType.shape.count,
+                  biasShape == [convOp.resultType.shape[outFeatureDim]] else { continue }
 
             var matchedIndices = [convIdx, biasDef.index, consumerIdx]
             var rootIdx = consumerIdx
             var activation: String = "none"
 
-            // Optional activation immediately after add — relu / sigmoid / tanh.
-            // (silu is decomposed as multiply+sigmoid; skipped for now.)
-            if useCount[addOp.result, default: 0] == 1,
+            // Optional activation immediately after add — relu / silu / sigmoid / tanh / customCall.
+            let addUses = useCount[addOp.result, default: 0]
+            if addUses == 1,
                let activeIdx = function.operations.firstIndex(where: { $0.operands.contains(addOp.result) }),
                activeIdx > consumerIdx {
                 let activeOp = function.operations[activeIdx]
                 let act: String?
                 switch activeOp.kind {
                 case .maximum:
-                    // ReLU: maximum(x, 0). Confirm the second operand is a constant zero.
-                    if activeOp.operands.count == 2,
-                       let otherDef = definingOps[activeOp.operands[1]],
-                       otherDef.op.kind == .constant {
-                        act = "relu"
+                    // ReLU: maximum(x, 0) or maximum(0, x) where 0 may be constant or broadcast(constant 0).
+                    if activeOp.operands.count == 2 {
+                        let other = activeOp.operands[0] == addOp.result ? activeOp.operands[1] : activeOp.operands[0]
+                        act = isZeroScalarOrSplat(other) ? "relu" : nil
                     } else { act = nil }
                 case .logistic: act = "sigmoid"
                 case .tanh: act = "tanh"
+                case .customCall:
+                    if let target = activeOp.attributes.callTargetName {
+                        if target.contains("gelu") { act = "gelu" }
+                        else if target.contains("silu") { act = "silu" }
+                        else if target.contains("relu") { act = "relu" }
+                        else { act = nil }
+                    } else { act = nil }
                 default: act = nil
                 }
                 if let act {
@@ -490,13 +531,32 @@ public final class Analyzer: @unchecked Sendable {
                     matchedIndices.append(activeIdx)
                     rootIdx = activeIdx
                 }
+            } else if addUses == 2 {
+                // Check for SiLU: multiply(add, logistic(add))
+                let addConsumers = function.operations.enumerated().filter {
+                    $0.offset > consumerIdx && $0.element.operands.contains(addOp.result)
+                }
+                if addConsumers.count == 2,
+                   let sigEntry = addConsumers.first(where: { $0.element.kind == .logistic }),
+                   let mulEntry = addConsumers.first(where: { $0.element.kind == .multiply }),
+                   useCount[sigEntry.element.result, default: 0] == 1,
+                   mulEntry.element.operands.contains(sigEntry.element.result) {
+                    activation = "silu"
+                    matchedIndices.append(sigEntry.offset)
+                    matchedIndices.append(mulEntry.offset)
+                    rootIdx = mulEntry.offset
+                }
             }
+
+            var meta = PatternMetadata(activation: activation)
+            meta.inputTensor = bias1D
+            meta.outputTensor = function.operations[rootIdx].result
 
             patterns.append(DetectedPattern(
                 type: .convBiasActivation,
                 operationIndices: matchedIndices.sorted(),
                 rootIndex: rootIdx,
-                metadata: PatternMetadata(activation: activation)
+                metadata: meta
             ))
             for idx in matchedIndices { claimed.insert(idx) }
         }
@@ -654,13 +714,33 @@ public final class Analyzer: @unchecked Sendable {
     private func detectAttentionPatterns(_ function: HLOFunction, definingOps: [TensorID: (op: HLOOperation, index: Int)], shapes: [TensorID: [Int]]) -> [DetectedPattern] {
         var patterns: [DetectedPattern] = []
 
+        // Extracts a scalar float constant value (peeling broadcast_in_dim / reshape).
+        func extractScalarConstant(_ tid: TensorID) -> Float? {
+            var cur = tid
+            for _ in 0..<3 {
+                guard let def = definingOps[cur] else { return nil }
+                if def.op.kind == .constant, let cv = def.op.attributes.constantValue {
+                    switch cv {
+                    case .scalar(let v), .splat(let v, _): return Float(v)
+                    case .dense(let vs, _) where vs.count == 1: return Float(vs[0])
+                    default: return nil
+                    }
+                }
+                if (def.op.kind == .broadcastInDim || def.op.kind == .reshape),
+                   let first = def.op.operands.first {
+                    cur = first
+                } else {
+                    return nil
+                }
+            }
+            return nil
+        }
+
         // Walks back through the canonical numerically-stable softmax chain
         // (`divide(exp(subtract(scaled, max_bc)), sum_bc)`) to find the
-        // matmul that produced `scaled`. Returns (qkMatmulDef, softmaxOpIdx)
-        // where softmaxOpIdx is the *root* of the softmax (the `divide`).
-        // Optionally peels off a `multiply(scores, scale)` between the QK
-        // matmul and the subtract — that's the scaling factor `1/sqrt(d)`.
-        func walkExpandedSoftmax(_ rootInput: TensorID) -> (qk: (op: HLOOperation, index: Int), softmaxRootIdx: Int, masked: Bool)? {
+        // matmul that produced `scaled`. Returns (qkMatmulDef, softmaxOpIdx, masked, scale, internalIndices)
+        // where `internalIndices` includes every op inside the softmax/scale/mask subgraph.
+        func walkExpandedSoftmax(_ rootInput: TensorID) -> (qk: (op: HLOOperation, index: Int), softmaxRootIdx: Int, masked: Bool, scale: Float, internalIndices: [Int])? {
             guard let divDef = definingOps[rootInput],
                   divDef.op.kind == .divide,
                   divDef.op.operands.count == 2,
@@ -670,28 +750,69 @@ public final class Analyzer: @unchecked Sendable {
                   subDef.op.kind == .subtract,
                   subDef.op.operands.count == 2 else { return nil }
 
+            var internalIdx: [Int] = [divDef.index, expDef.index, subDef.index]
+            // Include denominator (sum_bc -> sum) and max (max_bc -> max) ops in internalIdx
+            if let sumBcDef = definingOps[divDef.op.operands[1]] {
+                internalIdx.append(sumBcDef.index)
+                if sumBcDef.op.kind == .broadcastInDim, let s0 = sumBcDef.op.operands.first,
+                   let sumDef = definingOps[s0] {
+                    internalIdx.append(sumDef.index)
+                }
+            }
+            if let maxBcDef = definingOps[subDef.op.operands[1]] {
+                internalIdx.append(maxBcDef.index)
+                if maxBcDef.op.kind == .broadcastInDim, let m0 = maxBcDef.op.operands.first,
+                   let maxDef = definingOps[m0] {
+                    internalIdx.append(maxDef.index)
+                }
+            }
+
             // Walk the numerator's pre-shift value back to the Q·Kᵀ matmul,
-            // peeling the ops that sit between it and the softmax:
-            //  - scaling (multiply / divide by 1/√d), broadcasts, reshapes;
-            //  - the causal-mask `select(mask, scores, -inf)` — follow the
-            //    on-true (scores) branch and flag that a mask is present so the
-            //    fusion doesn't silently drop it.
+            // peeling scaling (multiply / divide by constant scalar), casts,
+            // reshapes, and causal-mask `select(mask, scores, -inf)`.
             var cur = subDef.op.operands[0]
             var masked = false
+            var scale: Float = 1.0
             var hops = 0
             while hops < 8 {
                 guard let def = definingOps[cur] else { return nil }
                 if def.op.kind == .dot || def.op.kind == .dotGeneral {
-                    return (qk: def, softmaxRootIdx: divDef.index, masked: masked)
+                    return (qk: def, softmaxRootIdx: divDef.index, masked: masked, scale: scale, internalIndices: internalIdx)
                 }
+                internalIdx.append(def.index)
                 switch def.op.kind {
-                case .multiply, .broadcastInDim, .divide, .reshape, .convert:
+                case .multiply:
+                    guard def.op.operands.count == 2 else { return nil }
+                    if let c = extractScalarConstant(def.op.operands[1]) {
+                        scale *= c
+                        cur = def.op.operands[0]
+                    } else if let c = extractScalarConstant(def.op.operands[0]) {
+                        scale *= c
+                        cur = def.op.operands[1]
+                    } else {
+                        return nil
+                    }
+                case .divide:
+                    guard def.op.operands.count == 2,
+                          let c = extractScalarConstant(def.op.operands[1]),
+                          c != 0 else { return nil }
+                    scale /= c
+                    cur = def.op.operands[0]
+                case .broadcastInDim, .reshape, .convert:
                     guard !def.op.operands.isEmpty else { return nil }
-                    cur = def.op.operands[0]   // scores / numerator side
+                    cur = def.op.operands[0]
                 case .select:
-                    guard def.op.operands.count >= 2 else { return nil }
-                    masked = true
-                    cur = def.op.operands[1]   // select(mask, scores, fill) → scores
+                    guard def.op.operands.count >= 3 else { return nil }
+                    // Verify fill value is negative infinity or large negative sentinel.
+                    if let fill = extractScalarConstant(def.op.operands[2]), fill <= -1e4 {
+                        masked = true
+                        cur = def.op.operands[1]
+                    } else if let fill = extractScalarConstant(def.op.operands[1]), fill <= -1e4 {
+                        masked = true
+                        cur = def.op.operands[2]
+                    } else {
+                        return nil
+                    }
                 default:
                     return nil
                 }
@@ -708,6 +829,8 @@ public final class Analyzer: @unchecked Sendable {
             var softmaxRootIdx: Int? = nil
             var qkMatmulDef: (op: HLOOperation, index: Int)? = nil
             var masked = false
+            var extractedScale: Float? = nil
+            var extraInternalIndices: [Int] = []
 
             // Variant 1: softmax encoded as a single `customCall("softmax")`.
             if let cdef = definingOps[op.operands[0]],
@@ -717,28 +840,34 @@ public final class Analyzer: @unchecked Sendable {
                (qkDef.op.kind == .dot || qkDef.op.kind == .dotGeneral) {
                 softmaxRootIdx = cdef.index
                 qkMatmulDef = qkDef
+                extractedScale = 1.0
             }
 
             // Variant 2: numerically-stable softmax expanded into
             // divide / exp / subtract / reduce_max / multiply chain.
             if softmaxRootIdx == nil {
-                if let (qk, smRoot, sawMask) = walkExpandedSoftmax(op.operands[0]) {
+                if let (qk, smRoot, sawMask, sc, internalIdx) = walkExpandedSoftmax(op.operands[0]) {
                     qkMatmulDef = qk
                     softmaxRootIdx = smRoot
                     masked = sawMask
+                    extractedScale = sc
+                    extraInternalIndices = internalIdx
                 }
             }
 
             guard let smIdx = softmaxRootIdx, let qk = qkMatmulDef else { continue }
 
-            // Found attention pattern!
-            let operationIndices = [qk.index, smIdx, index]
+            // Found attention pattern! First 3 entries are always [qk, softmaxRoot, finalMatmul],
+            // followed by all internal softmax/scale/mask op indices so AttentionFusionPass
+            // can accurately verify that no intermediate is consumed outside the pattern.
+            let operationIndices = [qk.index, smIdx, index] + extraInternalIndices
 
             // Extract configuration from shapes
             var metadata = PatternMetadata()
             // Record whether a causal mask sits inside the softmax — a fused
             // attention kernel MUST apply it; dropping it silently miscomputes.
             metadata.causalMask = masked
+            metadata.scale = extractedScale
             if let qShape = shapes[qk.op.operands[0]] {
                 if qShape.count >= 3 {
                     metadata.numHeads = qShape[qShape.count - 3]
@@ -1757,147 +1886,246 @@ public final class Analyzer: @unchecked Sendable {
         )
     }
 
-    /// Detects FFN patterns.
+    /// Detects exact, single-pass 2-layer FFN patterns:
+    ///   `Y = act(X @ W1 [+ b1]) @ W2 [+ b2]`
+    /// strictly gated to pure-forward 2D fp32 standard matmuls with small output
+    /// dimension (`O <= 32`) where single-pass tiled execution has ZERO hidden-layer
+    /// recomputation and eliminates all intermediate DRAM traffic.
+    /// Wider FFNs (`O > 32`, e.g. Transformer 768->3072->768) are left untouched
+    /// so `MatMulBiasActFusionPass` fuses each layer with MPP cooperative tensors.
     private func detectFFNPatterns(_ function: HLOFunction, definingOps: [TensorID: (op: HLOOperation, index: Int)], shapes: [TensorID: [Int]]) -> [DetectedPattern] {
         var patterns: [DetectedPattern] = []
-        // Tracks the indices of ops that are part of an already-emitted FFN
-        // pattern. In multi-layer MLPs (dot→relu→dot→relu→dot…) the same dot
-        // is the *root* of one pattern and the *up-matmul* of the next; if we
-        // emit both, the fusion pass would replace the dot with a fused_ffn
-        // for the first pattern and the second pattern would point at a
-        // stale operand. Greedy first-wins assignment avoids that — once a
-        // dot is committed as either an up-matmul or a root, it can't be
-        // reused.
         var consumedIndices = Set<Int>()
 
-        // Look for: matmul -> activation -> matmul (standard FFN)
-        // or: matmul -> activation * matmul -> matmul (gated FFN)
-        // The "activation" can be:
-        //   - a single op:   tanh / logistic / customCall(gelu|silu)
-        //   - SiLU expanded: multiply(x, logistic(x))     (x * sigmoid(x))
-        //   - ReLU expanded: maximum(x, zero_constant)
-        //   - the activation may sit on top of an optional add(bias) that
-        //     itself sits on top of the up-matmul.
-        for (index, op) in function.operations.enumerated() {
-            guard op.kind == .dot || op.kind == .dotGeneral else { continue }
+        var useCount: [TensorID: Int] = [:]
+        for op in function.operations {
+            for operand in op.operands {
+                useCount[operand, default: 0] += 1
+            }
+        }
+        for retVal in function.returnValues {
+            useCount[retVal, default: 0] += 1
+        }
 
-            // Check if input comes from a recognised activation node.
-            guard let activationDef = definingOps[op.operands[0]] else { continue }
+        func shapeOf(_ tid: TensorID) -> [Int]? {
+            if let s = shapes[tid] { return s }
+            if let d = definingOps[tid] { return d.op.resultType.shape }
+            return function.inputs.first(where: { $0.name == tid })?.type.shape
+        }
 
-            // Tries to peel an optional add(bias) before the up-matmul.
-            // Returns the up-matmul's defining op if found.
-            func upMatmulFor(_ activationInput: TensorID) -> (op: HLOOperation, index: Int)? {
-                guard let def = definingOps[activationInput] else { return nil }
-                if def.op.kind == .dot || def.op.kind == .dotGeneral {
-                    return def
+        func elemTypeOf(_ tid: TensorID) -> ElementType? {
+            if let d = definingOps[tid] { return d.op.resultType.elementType }
+            return function.inputs.first(where: { $0.name == tid })?.type.elementType
+        }
+
+        func isStandard2DFP32MatMul(_ op: HLOOperation) -> Bool {
+            guard (op.kind == .dot || op.kind == .dotGeneral),
+                  op.operands.count == 2,
+                  op.resultType.elementType == .float32,
+                  op.resultType.shape.count == 2,
+                  elemTypeOf(op.operands[0]) == .float32,
+                  elemTypeOf(op.operands[1]) == .float32 else { return false }
+            if op.kind == .dotGeneral {
+                if let dn = op.attributes.dotDimensionNumbers {
+                    guard dn.lhsBatchingDimensions.isEmpty,
+                          dn.rhsBatchingDimensions.isEmpty,
+                          dn.lhsContractingDimensions == [1],
+                          dn.rhsContractingDimensions == [0] else { return false }
                 }
-                // Allow add(matmul, bias_broadcast) before the activation.
-                if def.op.kind == .add, def.op.operands.count == 2,
-                   let lhs = definingOps[def.op.operands[0]],
-                   lhs.op.kind == .dot || lhs.op.kind == .dotGeneral {
-                    return lhs
+                guard !(op.attributes.lhsTranspose ?? false),
+                      !(op.attributes.rhsTranspose ?? false) else { return false }
+            }
+            return true
+        }
+
+        func isZeroScalarOrSplat(_ tid: TensorID) -> Bool {
+            var cur = tid
+            for _ in 0..<3 {
+                guard let def = definingOps[cur] else { return false }
+                if def.op.kind == .constant, let cv = def.op.attributes.constantValue {
+                    switch cv {
+                    case .scalar(let v), .splat(let v, _): return v == 0.0
+                    case .dense(let vs, _): return !vs.isEmpty && vs.allSatisfy { $0 == 0.0 }
+                    default: return false
+                    }
                 }
-                return nil
+                if (def.op.kind == .broadcastInDim || def.op.kind == .reshape),
+                   let first = def.op.operands.first {
+                    cur = first
+                } else {
+                    return false
+                }
+            }
+            return false
+        }
+
+        func unwrap1DBias(_ bcastTID: TensorID, expectedCols: Int) -> (bias1D: TensorID, bcastIdx: Int)? {
+            guard let bdef = definingOps[bcastTID],
+                  bdef.op.kind == .broadcastInDim,
+                  bdef.op.operands.count == 1,
+                  bdef.op.attributes.dimensions == [1] else { return nil }
+            let b1d = bdef.op.operands[0]
+            guard shapeOf(b1d) == [expectedCols], elemTypeOf(b1d) == .float32 else { return nil }
+            return (b1d, bdef.index)
+        }
+
+        for (downIdx, downOp) in function.operations.enumerated() {
+            guard isStandard2DFP32MatMul(downOp), !consumedIndices.contains(downIdx) else { continue }
+            let M = downOp.resultType.shape[0]
+            let O = downOp.resultType.shape[1]
+            // Single-pass zero-recomputation gate:
+            // - O <= 32 ensures only 1 output column block (zero recomputation of H).
+            // - M >= 512 ensures >= 16 threadgroups (BM=32) to saturate GPU cores;
+            //   smaller batches run faster as two 2D-parallel fused MatMulBiasAct ops.
+            guard M >= 512, O >= 1, O <= 32 else { continue }
+
+            // Check optional trailing bias2 add: add(downOp, broadcast(b2))
+            var rootIdx = downIdx
+            var rootOp = downOp
+            var bias2Tensor: TensorID? = nil
+            var extraIndices: [Int] = []
+            if useCount[downOp.result, default: 0] == 1,
+               let addIdx = function.operations.firstIndex(where: { $0.operands.contains(downOp.result) }),
+               addIdx > downIdx,
+               !consumedIndices.contains(addIdx) {
+                let addOp = function.operations[addIdx]
+                if addOp.kind == .add, addOp.operands.count == 2 {
+                    let other = addOp.operands[0] == downOp.result ? addOp.operands[1] : addOp.operands[0]
+                    if let (b2, b2BcastIdx) = unwrap1DBias(other, expectedCols: O) {
+                        rootIdx = addIdx
+                        rootOp = addOp
+                        bias2Tensor = b2
+                        extraIndices.append(addIdx)
+                        extraIndices.append(b2BcastIdx)
+                    }
+                }
             }
 
-            // Returns true if `t` is a constant tensor whose every element is 0.
-            // Used to identify ReLU-as-maximum where the comparand is a zero
-            // constant (the canonical lowering of ReLU in StableHLO).
-            func isZeroConstant(_ t: TensorID) -> Bool {
-                guard let def = definingOps[t], def.op.kind == .constant else { return false }
-                // The constant op carries its value via attributes; we don't
-                // inspect the literal here — the only constants used as the
-                // second operand of a `maximum` feeding a matmul are
-                // overwhelmingly ReLU's zero. False positives are harmless
-                // (the fused kernel handles general maximum-bias).
-                return true
+            // Activation immediately feeding downOp.operands[0] must be single-use.
+            let actTID = downOp.operands[0]
+            guard useCount[actTID, default: 0] == 1,
+                  let actDef = definingOps[actTID],
+                  !consumedIndices.contains(actDef.index) else { continue }
+
+            var activationType: String? = nil
+            var actInputTID: TensorID? = nil
+            var actIndices: [Int] = [actDef.index]
+            var expectedActInputUses = 1
+
+            switch actDef.op.kind {
+            case .maximum where actDef.op.operands.count == 2:
+                if isZeroScalarOrSplat(actDef.op.operands[1]) {
+                    activationType = "relu"
+                    actInputTID = actDef.op.operands[0]
+                } else if isZeroScalarOrSplat(actDef.op.operands[0]) {
+                    activationType = "relu"
+                    actInputTID = actDef.op.operands[1]
+                }
+            case .tanh where actDef.op.operands.count == 1:
+                activationType = "tanh"
+                actInputTID = actDef.op.operands[0]
+            case .logistic where actDef.op.operands.count == 1:
+                activationType = "sigmoid"
+                actInputTID = actDef.op.operands[0]
+            case .customCall where actDef.op.operands.count == 1:
+                if let target = actDef.op.attributes.callTargetName {
+                    if target.contains("gelu") { activationType = "gelu"; actInputTID = actDef.op.operands[0] }
+                    else if target.contains("silu") { activationType = "silu"; actInputTID = actDef.op.operands[0] }
+                    else if target.contains("relu") { activationType = "relu"; actInputTID = actDef.op.operands[0] }
+                }
+            case .multiply where actDef.op.operands.count == 2:
+                let a = actDef.op.operands[0], b = actDef.op.operands[1]
+                if let bDef = definingOps[b], bDef.op.kind == .logistic, bDef.op.operands.first == a,
+                   useCount[b, default: 0] == 1 {
+                    activationType = "silu"; actInputTID = a; actIndices.append(bDef.index); expectedActInputUses = 2
+                } else if let aDef = definingOps[a], aDef.op.kind == .logistic, aDef.op.operands.first == b,
+                          useCount[a, default: 0] == 1 {
+                    activationType = "silu"; actInputTID = b; actIndices.append(aDef.index); expectedActInputUses = 2
+                }
+            default:
+                break
             }
 
-            // Variant 1: single-op activation:
-            //   - tanh
-            //   - logistic
-            //   - customCall("gelu" | "silu")
-            //   - maximum(., 0) (canonical ReLU lowering)
-            let isSingleActivation = activationDef.op.kind == .tanh ||
-                                     activationDef.op.kind == .logistic ||
-                                     (activationDef.op.kind == .customCall &&
-                                      (activationDef.op.attributes.callTargetName?.contains("gelu") == true ||
-                                       activationDef.op.attributes.callTargetName?.contains("silu") == true ||
-                                       activationDef.op.attributes.callTargetName?.contains("relu") == true)) ||
-                                     (activationDef.op.kind == .maximum &&
-                                      activationDef.op.operands.count == 2 &&
-                                      isZeroConstant(activationDef.op.operands[1]))
+            guard let actName = activationType,
+                  let preActTID = actInputTID,
+                  useCount[preActTID, default: 0] == expectedActInputUses,
+                  let preActDef = definingOps[preActTID] else { continue }
 
-            // Variant 2: SiLU/swish expanded as multiply(x, logistic(x)).
-            // Same multiply-form is used by GeGLU (multiply(x, gelu(x))) when
-            // the gelu is encoded as a customCall.
-            var isMultiplyActivation = false
-            var multiplyActivationInput: TensorID? = nil
-            if activationDef.op.kind == .multiply, activationDef.op.operands.count == 2 {
-                let a = activationDef.op.operands[0]
-                let b = activationDef.op.operands[1]
-                let aDef = definingOps[a]
-                let bDef = definingOps[b]
-                let aIsAct: (TensorID, HLOOperation)? = {
-                    if let aDef, (aDef.op.kind == .logistic || aDef.op.kind == .tanh ||
-                                  (aDef.op.kind == .customCall &&
-                                   (aDef.op.attributes.callTargetName?.contains("gelu") == true ||
-                                    aDef.op.attributes.callTargetName?.contains("silu") == true))),
-                       aDef.op.operands.first == b {
-                        return (b, aDef.op)
+            // Peel optional bias1 add before upMatmul
+            let upMatmulDef: (op: HLOOperation, index: Int)
+            var bias1Tensor: TensorID? = nil
+            var upBiasIndices: [Int] = []
+
+            if isStandard2DFP32MatMul(preActDef.op) {
+                upMatmulDef = preActDef
+            } else if preActDef.op.kind == .add, preActDef.op.operands.count == 2 {
+                let H = preActDef.op.resultType.shape.count == 2 ? preActDef.op.resultType.shape[1] : 0
+                let pair: ((op: HLOOperation, index: Int), TensorID)? = {
+                    if let d0 = definingOps[preActDef.op.operands[0]], isStandard2DFP32MatMul(d0.op) {
+                        return (d0, preActDef.op.operands[1])
+                    }
+                    if let d1 = definingOps[preActDef.op.operands[1]], isStandard2DFP32MatMul(d1.op) {
+                        return (d1, preActDef.op.operands[0])
                     }
                     return nil
                 }()
-                let bIsAct: (TensorID, HLOOperation)? = {
-                    if let bDef, (bDef.op.kind == .logistic || bDef.op.kind == .tanh ||
-                                  (bDef.op.kind == .customCall &&
-                                   (bDef.op.attributes.callTargetName?.contains("gelu") == true ||
-                                    bDef.op.attributes.callTargetName?.contains("silu") == true))),
-                       bDef.op.operands.first == a {
-                        return (a, bDef.op)
-                    }
-                    return nil
-                }()
-                if let act = aIsAct ?? bIsAct {
-                    isMultiplyActivation = true
-                    multiplyActivationInput = act.0   // the X in `multiply(X, sigmoid(X))`
-                }
-            }
-
-            let activationInput: TensorID
-            if isSingleActivation {
-                activationInput = activationDef.op.operands[0]
-            } else if isMultiplyActivation, let x = multiplyActivationInput {
-                activationInput = x
+                guard let (mmDef, otherBias) = pair,
+                      useCount[mmDef.op.result, default: 0] == 1,
+                      let (b1, b1BcastIdx) = unwrap1DBias(otherBias, expectedCols: H) else { continue }
+                upMatmulDef = mmDef
+                bias1Tensor = b1
+                upBiasIndices = [preActDef.index, b1BcastIdx]
             } else {
                 continue
             }
 
-            guard let upMatmul = upMatmulFor(activationInput) else { continue }
+            guard !consumedIndices.contains(upMatmulDef.index) else { continue }
 
-            // Skip if either the up-matmul or this root is already committed
-            // to an earlier pattern. See `consumedIndices` comment above.
-            if consumedIndices.contains(upMatmul.index) || consumedIndices.contains(index) {
-                continue
+            // Check dimensions: X[M, K] @ W1[K, H] -> [M, H], [M, H] @ W2[H, O] -> [M, O]
+            guard let xShape = shapeOf(upMatmulDef.op.operands[0]),
+                  let w1Shape = shapeOf(upMatmulDef.op.operands[1]),
+                  let w2Shape = shapeOf(downOp.operands[1]),
+                  xShape.count == 2, w1Shape.count == 2, w2Shape.count == 2 else { continue }
+            let K = xShape[1]
+            let H = w1Shape[1]
+            guard xShape[0] == M, w1Shape[0] == K, w2Shape[0] == H, w2Shape[1] == O else { continue }
+            // Alignments for fast vectorized/MPP single-pass FFN kernel:
+            guard K >= 16 && K % 16 == 0, H >= 32 && H % 32 == 0 else { continue }
+            // M == 1 GEMV-FFN stages Hs[H] in threadgroup memory (cap at 16 KB -> H <= 4096).
+            if M == 1 && H > 4096 { continue }
+
+            var allIndices = [upMatmulDef.index] + upBiasIndices + actIndices + [downIdx] + extraIndices
+            allIndices = Array(Set(allIndices)).sorted()
+            if allIndices.contains(where: { consumedIndices.contains($0) }) { continue }
+
+            // Pure-forward safety: no non-root matched op may be returned or consumed outside the pattern.
+            let idxSet = Set(allIndices)
+            let hasExternalIntermediateUse = allIndices.contains { idx in
+                guard idx != rootIdx else { return false }
+                let res = function.operations[idx].result
+                if function.returnValues.contains(res) { return true }
+                return function.operations.enumerated().contains { (i, other) in
+                    !idxSet.contains(i) && other.operands.contains(res)
+                }
             }
+            if hasExternalIntermediateUse { continue }
 
             var metadata = PatternMetadata()
-            if let inputShape = shapes[upMatmul.op.operands[0]] {
-                metadata.hiddenDim = inputShape.last
-            }
-            if let upShape = shapes[upMatmul.op.result] {
-                metadata.hiddenDim = upShape.last
-            }
+            metadata.hiddenDim = K
+            metadata.activation = actName
+            metadata.bias1Tensor = bias1Tensor
+            metadata.bias2Tensor = bias2Tensor
+            metadata.outputTensor = rootOp.result
 
+            // operationIndices starts with [upMatmulIdx, actIdx, downIdx] so PassManager can
+            // locate upMatmul and downMatmul cleanly.
             patterns.append(DetectedPattern(
                 type: .ffn,
-                operationIndices: [upMatmul.index, activationDef.index, index],
-                rootIndex: index,
+                operationIndices: [upMatmulDef.index, actDef.index, downIdx] + upBiasIndices + extraIndices,
+                rootIndex: rootIdx,
                 metadata: metadata
             ))
-            consumedIndices.insert(upMatmul.index)
-            consumedIndices.insert(activationDef.index)
-            consumedIndices.insert(index)
+            for idx in allIndices { consumedIndices.insert(idx) }
         }
 
         return patterns
@@ -1966,16 +2194,17 @@ public final class Analyzer: @unchecked Sendable {
                   !claimed.contains(mmDef.index),
                   (useCount[mmDef.op.result] ?? 0) == 1 else { return nil }
 
-            // Eligibility for Metal 4 MPP cooperative tensor epilogue:
+            // Eligibility for fused MatMul + Bias + Activation:
             // 2D fp32 standard matmul (no batching, contracting [1]x[0], no transpose),
-            // M >= 32, N >= 32, K >= 32 && K % 16 == 0.
+            // either M >= 32 (MPP cooperative tensor / small-N split-K) or M == 1 (GEMV + epilogue),
+            // K >= 32 && K % 16 == 0.
             let mmOp = mmDef.op
             guard mmOp.operands.count == 2,
                   mmOp.resultType.elementType == .float32,
                   mmOp.resultType.shape.count == 2 else { return nil }
             let M = mmOp.resultType.shape[0]
             let N = mmOp.resultType.shape[1]
-            guard M >= 32, N >= 1 else { return nil }
+            guard (M >= 32 || M == 1), N >= 1 else { return nil }
             if mmOp.kind == .dotGeneral {
                 if let dn = mmOp.attributes.dotDimensionNumbers {
                     guard dn.lhsBatchingDimensions.isEmpty,

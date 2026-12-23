@@ -21,14 +21,6 @@ public final class Client: @unchecked Sendable {
 
     // MARK: - Properties
 
-    /// Emits the "-O3 under repair, falling back to -O2" warning exactly once
-    /// per process (a static `let` initializer is run at most once, thread-safe).
-    private static let o3FallbackWarningOnce: Bool = {
-        FileHandle.standardError.write(Data(
-            "[MetalHLO] warning: -O3 is experimental and under active repair; using -O2 instead. Set METALHLO_ALLOW_O3=1 to force -O3 (may crash or miscompile).\n".utf8))
-        return true
-    }()
-
     private let executor: MetalExecutor
 
     /// Shared compilation cache persisted across `compile(_:config:)` calls on
@@ -196,15 +188,48 @@ public final class Client: @unchecked Sendable {
         // Attention = a (batched) dot_general feeding a softmax. `exponential`
         // identifies the softmax and distinguishes it from FFN activations
         // (ReLU = maximum, SiLU = logistic), so FFN graphs keep their codegen
-        // fusion. The no-config compile's pattern optimizer fuses this into
-        // MPSGraph's native `scaledDotProductAttention` (≈MLX parity, often
-        // faster). Route to that pure-MPSGraph path rather than `.auto`: attention's
-        // matmuls aren't ANE-recommended, so `.auto` would just fall back to the
-        // slow codegen attention anyway.
+        // fusion.
+        // - At O3 on Apple9+ (macOS 26+ MPP), pure-forward 4D fp32 D=64 self-attention
+        //   routes to our register-resident MPP TF32 FlashAttention-2 kernel on the
+        //   integrated Metal path (lower host dispatch overhead + faster compute).
+        // - At O0–O2 (or other shapes / when METALHLO_ATTN_MPSGRAPH=1), route to
+        //   MPSGraph's native `scaledDotProductAttention`.
         let hasAttention = env["METALHLO_ATTN_MPSGRAPH"] != "0"
             && mlir.contains("stablehlo.dot_general")
             && mlir.contains("stablehlo.exponential")
         if hasAttention {
+            let useO3FlashAttention: Bool = {
+                guard config.optimizationLevel == .O3,
+                      env["METALHLO_ATTN_MPSGRAPH"] != "1",
+                      env["METALHLO_DISABLE_MPP"] != "1",
+                      env["METALHLO_EXACT_FP32"] != "1" else { return false }
+                if #available(macOS 26.0, iOS 26.0, *) {
+                    guard device.supportsFamily(.apple9) else { return false }
+                } else {
+                    return false
+                }
+                guard let parsed = try? Parser(source: mlir).parse() else { return false }
+                let fn = parsed.function
+                let analyzer = Analyzer()
+                let analysis = analyzer.analyze(fn)
+                let attnPatterns = analysis.patterns.filter { $0.type == .attention || $0.type == .multiHeadAttention }
+                guard !attnPatterns.isEmpty else { return false }
+                // Only use O3 FlashAttention when every detected attention is 4D fp32 D=64 self-attention
+                // and the graph contains no other non-attention ops that prefer MPSGraph.
+                return attnPatterns.allSatisfy { p in
+                    guard p.metadata.headDim == 64,
+                          p.operationIndices.count >= 3 else { return false }
+                    let qk = fn.operations[p.operationIndices[0]]
+                    let root = fn.operations[p.rootIndex]
+                    return qk.resultType.elementType == .float32
+                        && root.resultType.elementType == .float32
+                        && root.resultType.shape.count == 4
+                        && root.resultType.shape[3] == 64
+                }
+            }()
+            if useO3FlashAttention {
+                return try compileGPUOnlyCodegen(mlir, config: config)
+            }
             return try compile(mlir)
         }
 
@@ -340,20 +365,7 @@ public final class Client: @unchecked Sendable {
     /// graph that routes to heterogeneous and then falls back would re-route and
     /// recurse until the stack overflows (SIGBUS).
     private func compileGPUOnlyCodegen(_ mlir: String, config: CompilationConfig) throws -> Executable {
-        // ─── O3 is UNDER REPAIR and gated off for users ──────────────────
-        // -O3 (aggressivePasses) enables the pattern-fusion stack — but those
-        // passes currently hit broken/incomplete code: a cross-layer
-        // residual fusion that crashed the compiler, a fusedGelu custom_call
-        // with a binding failure, and a fused-attention kernel that drops the
-        // causal mask (wrong results). Until those are fixed, treat -O3 as -O2
-        // so users get a correct (if unfused) compile. Developers working on
-        // the fix opt in with METALHLO_ALLOW_O3=1.
-        var optLevel = config.optimizationLevel
-        if optLevel == .O3,
-           ProcessInfo.processInfo.environment["METALHLO_ALLOW_O3"] != "1" {
-            _ = Client.o3FallbackWarningOnce
-            optLevel = .O2
-        }
+        let optLevel = config.optimizationLevel
 
         // Map optimization level to appropriate pass set if user hasn't specified
         let effectiveEnabledPasses: Set<String>?

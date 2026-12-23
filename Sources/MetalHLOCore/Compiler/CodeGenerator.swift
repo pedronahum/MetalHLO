@@ -2570,7 +2570,8 @@ public final class CodeGenerator: @unchecked Sendable {
     }
 
     /// Fast MPP cooperative-tensor GEMM path for pointwise 1×1 NHWC stride-1
-    /// pad-0 ungrouped fp32 convolutions (`[B, H, W, Cin] * [1, 1, Cin, Cout]`).
+    /// pad-0 ungrouped fp32 convolutions (`[B, H, W, Cin] * [1, 1, Cin, Cout]`),
+    /// with optional in-register per-channel bias + activation epilogue.
     /// In row-major NHWC layout this is bit-for-bit identical to `[B*H*W, Cin] @ [Cin, Cout]`.
     private func generatePointwise1x1ConvMPPSource(
         entryPoint: String,
@@ -2578,7 +2579,9 @@ public final class CodeGenerator: @unchecked Sendable {
         weightsShape: [Int],
         outputShape: [Int],
         attributes: HLOAttributes,
-        elementType: ElementType
+        elementType: ElementType,
+        hasBias: Bool = false,
+        activation: ActivationType = .none
     ) -> (String, String, TuningConfig?)? {
         guard elementType == .float32,
               supportsMetalPerformancePrimitives(),
@@ -2629,6 +2632,52 @@ public final class CodeGenerator: @unchecked Sendable {
         let exactFp32 = ProcessInfo.processInfo.environment["METALHLO_EXACT_FP32"] == "1"
         let relaxedFlag = exactFp32 ? "false" : "true"
 
+        let actExpr: String
+        switch activation {
+        case .relu: actExpr = "max(x, 0.0f)"
+        case .sigmoid: actExpr = "1.0f / (1.0f + exp(-x))"
+        case .tanh: actExpr = "tanh(x)"
+        case .silu: actExpr = "x / (1.0f + exp(-x))"
+        case .gelu, .geluApproximate:
+            actExpr = "x * 0.5f * (1.0f + tanh(0.7978845608f * (x + 0.044715f * x * x * x)))"
+        case .none: actExpr = "x"
+        }
+
+        let paramsDecl: String
+        if hasBias {
+            paramsDecl = """
+                device float* A_ptr [[buffer(0)]],
+                device float* B_ptr [[buffer(1)]],
+                device const float* bias [[buffer(2)]],
+                device float* C_ptr [[buffer(3)]],
+                constant uint& count [[buffer(4)]],
+            """
+        } else {
+            paramsDecl = """
+                device float* A_ptr [[buffer(0)]],
+                device float* B_ptr [[buffer(1)]],
+                device float* C_ptr [[buffer(2)]],
+                constant uint& count [[buffer(3)]],
+            """
+        }
+
+        let epilogueCode: String
+        if hasBias || activation != .none {
+            let biasAdd = hasBias ? " + ((col < uint(N_DIM)) ? bias[col] : 0.0f)" : ""
+            epilogueCode = """
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto coord = cT.get_multidimensional_index(i);
+                        uint col = nCol + uint(coord[0]);
+                        float x = cT[i]\(biasAdd);
+                        cT[i] = \(actExpr);
+                    }
+                }
+            """
+        } else {
+            epilogueCode = ""
+        }
+
         let source = """
         #include <metal_stdlib>
         #include <metal_tensor>
@@ -2644,10 +2693,7 @@ public final class CodeGenerator: @unchecked Sendable {
         #define NSG \(nsg)
 
         kernel void \(entryPoint)(
-            device float* A_ptr [[buffer(0)]],
-            device float* B_ptr [[buffer(1)]],
-            device float* C_ptr [[buffer(2)]],
-            constant uint& count [[buffer(3)]],
+        \(paramsDecl)
             uint3 tgid [[threadgroup_position_in_grid]])
         {
             (void)count;
@@ -2683,6 +2729,7 @@ public final class CodeGenerator: @unchecked Sendable {
                 auto tB = B.slice(nCol, k);
                 op.run(tA, tB, cT);
             }
+        \(epilogueCode)
             auto mC = C.slice(nCol, mRow);
             cT.store(mC);
         }
@@ -2698,22 +2745,18 @@ public final class CodeGenerator: @unchecked Sendable {
         return (source, entryPoint, tuning)
     }
 
-    /// Implicit-GEMM tiled simdgroup_float8x8 kernel for NHWC fp32 ungrouped 2D
-    /// convolutions (`[B, H, W, Cin] * [kH, kW, Cin, Cout]`).
-    ///
-    /// Tile: `BM=32, BN=64, BK=16`, 4 simdgroups (128 threads/TG, arranged 2×2,
-    /// each computing a 16×32 sub-tile via 2×4 `simdgroup_float8x8` accumulators).
-    /// Uses 8 KB static threadgroup memory (shared between `As[32][16] + Bs[16][64]`
-    /// during the K loop and `Cs[32][64]` on partial boundary tiles for exact bounds-
-    /// safe stores). When `Cin % 16 == 0`, each `BK=16` block stays within a single
-    /// `(kh, kw)` tap and uses coalesced `float4` loads on both `input` and `weights`.
+    /// Implicit-GEMM tiled simdgroup_float8x8 / Metal 4 MPP TF32 kernel for NHWC fp32
+    /// ungrouped 2D convolutions (`[B, H, W, Cin] * [kH, kW, Cin, Cout]`), with optional
+    /// fused per-channel bias + activation epilogue.
     private func generateImplicitGemmConv2DSource(
         entryPoint: String,
         inputShape: [Int],
         weightsShape: [Int],
         outputShape: [Int],
         attributes: HLOAttributes,
-        elementType: ElementType
+        elementType: ElementType,
+        hasBias: Bool = false,
+        activation: ActivationType = .none
     ) -> (String, String, TuningConfig?)? {
         guard elementType == .float32,
               inputShape.count == 4, weightsShape.count == 4, outputShape.count == 4 else {
@@ -2759,6 +2802,17 @@ public final class CodeGenerator: @unchecked Sendable {
 
         let exactFp32 = ProcessInfo.processInfo.environment["METALHLO_EXACT_FP32"] == "1"
         let fastCinFloat4 = (cIn % 16 == 0)
+
+        let actExpr: String
+        switch activation {
+        case .relu: actExpr = "max(x, 0.0f)"
+        case .sigmoid: actExpr = "1.0f / (1.0f + exp(-x))"
+        case .tanh: actExpr = "tanh(x)"
+        case .silu: actExpr = "x / (1.0f + exp(-x))"
+        case .gelu, .geluApproximate:
+            actExpr = "x * 0.5f * (1.0f + tanh(0.7978845608f * (x + 0.044715f * x * x * x)))"
+        case .none: actExpr = "x"
+        }
 
         // Metal 4 MPP TF32 implicit-GEMM path (5x higher throughput than simdgroup_float8x8)
         // when K is a multiple of BK=32 (so B.slice never hits predicated tail loads).
@@ -2813,6 +2867,39 @@ public final class CodeGenerator: @unchecked Sendable {
                     }
                 """
             }
+            let mppParams: String
+            if hasBias {
+                mppParams = """
+                    device const float* input [[buffer(0)]],
+                    device float* weights [[buffer(1)]],
+                    device const float* bias [[buffer(2)]],
+                    device float* output [[buffer(3)]],
+                    constant uint& count [[buffer(4)]],
+                """
+            } else {
+                mppParams = """
+                    device const float* input [[buffer(0)]],
+                    device float* weights [[buffer(1)]],
+                    device float* output [[buffer(2)]],
+                    constant uint& count [[buffer(3)]],
+                """
+            }
+            let mppEpilogue: String
+            if hasBias || activation != .none {
+                let biasAdd = hasBias ? " + ((col < N_TOTAL) ? bias[col] : 0.0f)" : ""
+                mppEpilogue = """
+                    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                        if (cT.is_valid_element(i)) {
+                            auto coord = cT.get_multidimensional_index(i);
+                            uint col = nBase + uint(coord[0]);
+                            float x = cT[i]\(biasAdd);
+                            cT[i] = \(actExpr);
+                        }
+                    }
+                """
+            } else {
+                mppEpilogue = ""
+            }
             let mppSource = """
             #include <metal_stdlib>
             #include <metal_tensor>
@@ -2825,10 +2912,7 @@ public final class CodeGenerator: @unchecked Sendable {
             // Implicit-GEMM NHWC Conv2D via Metal 4 MPP TF32 matmul2d:
             // BM=32, BN=64, BK=32, 4 simdgroups (128 threads), 4 KB threadgroup As.
             kernel void \(entryPoint)(
-                device const float* input [[buffer(0)]],
-                device float* weights [[buffer(1)]],
-                device float* output [[buffer(2)]],
-                constant uint& count [[buffer(3)]],
+            \(mppParams)
                 uint3 tgid [[threadgroup_position_in_grid]],
                 uint tid [[thread_index_in_threadgroup]])
             {
@@ -2882,7 +2966,7 @@ public final class CodeGenerator: @unchecked Sendable {
                     op.run(tA, tB, cT);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
-
+            \(mppEpilogue)
                 auto mC = C.slice(nBase, mBase);
                 cT.store(mC);
             }
@@ -2939,6 +3023,92 @@ public final class CodeGenerator: @unchecked Sendable {
             """
         }
 
+        let sgParams: String
+        if hasBias {
+            sgParams = """
+                device const float* input [[buffer(0)]],
+                device const float* weights [[buffer(1)]],
+                device const float* bias [[buffer(2)]],
+                device float* output [[buffer(3)]],
+                constant uint& count [[buffer(4)]],
+            """
+        } else {
+            sgParams = """
+                device const float* input [[buffer(0)]],
+                device const float* weights [[buffer(1)]],
+                device float* output [[buffer(2)]],
+                constant uint& count [[buffer(3)]],
+            """
+        }
+
+        let sgStoreCode: String
+        if hasBias || activation != .none {
+            let biasAdd = hasBias ? " + bias[gn]" : ""
+            sgStoreCode = """
+                threadgroup float* Cs = smem;
+                threadgroup float* cs0 = Cs + sgRow * 64u + sgCol;
+                threadgroup float* cs1 = cs0 + 8u * 64u;
+                simdgroup_store(acc00, cs0 + 0u,  64);
+                simdgroup_store(acc01, cs0 + 8u,  64);
+                simdgroup_store(acc02, cs0 + 16u, 64);
+                simdgroup_store(acc03, cs0 + 24u, 64);
+                simdgroup_store(acc10, cs1 + 0u,  64);
+                simdgroup_store(acc11, cs1 + 8u,  64);
+                simdgroup_store(acc12, cs1 + 16u, 64);
+                simdgroup_store(acc13, cs1 + 24u, 64);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (uint idx = tid; idx < 2048u; idx += 128u) {
+                    const uint r = idx >> 6;
+                    const uint c = idx & 63u;
+                    const uint gm = mBase + r;
+                    const uint gn = nBase + c;
+                    if (gm < M_TOTAL && gn < N_TOTAL) {
+                        float x = Cs[idx]\(biasAdd);
+                        output[size_t(gm) * N_TOTAL + gn] = \(actExpr);
+                    }
+                }
+            """
+        } else {
+            sgStoreCode = """
+                if (mBase + 32u <= M_TOTAL && nBase + 64u <= N_TOTAL) {
+                    device float* c0 = output + size_t(mBase + sgRow) * N_TOTAL + nBase + sgCol;
+                    device float* c1 = c0 + 8ul * N_TOTAL;
+                    simdgroup_store(acc00, c0 + 0u,  N_TOTAL);
+                    simdgroup_store(acc01, c0 + 8u,  N_TOTAL);
+                    simdgroup_store(acc02, c0 + 16u, N_TOTAL);
+                    simdgroup_store(acc03, c0 + 24u, N_TOTAL);
+                    simdgroup_store(acc10, c1 + 0u,  N_TOTAL);
+                    simdgroup_store(acc11, c1 + 8u,  N_TOTAL);
+                    simdgroup_store(acc12, c1 + 16u, N_TOTAL);
+                    simdgroup_store(acc13, c1 + 24u, N_TOTAL);
+                } else {
+                    threadgroup float* Cs = smem;
+                    threadgroup float* cs0 = Cs + sgRow * 64u + sgCol;
+                    threadgroup float* cs1 = cs0 + 8u * 64u;
+                    simdgroup_store(acc00, cs0 + 0u,  64);
+                    simdgroup_store(acc01, cs0 + 8u,  64);
+                    simdgroup_store(acc02, cs0 + 16u, 64);
+                    simdgroup_store(acc03, cs0 + 24u, 64);
+                    simdgroup_store(acc10, cs1 + 0u,  64);
+                    simdgroup_store(acc11, cs1 + 8u,  64);
+                    simdgroup_store(acc12, cs1 + 16u, 64);
+                    simdgroup_store(acc13, cs1 + 24u, 64);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    for (uint idx = tid; idx < 2048u; idx += 128u) {
+                        const uint r = idx >> 6;
+                        const uint c = idx & 63u;
+                        const uint gm = mBase + r;
+                        const uint gn = nBase + c;
+                        if (gm < M_TOTAL && gn < N_TOTAL) {
+                            output[size_t(gm) * N_TOTAL + gn] = Cs[idx];
+                        }
+                    }
+                }
+            """
+        }
+
         let source = """
         #include <metal_stdlib>
         #include <metal_simdgroup_matrix>
@@ -2946,10 +3116,7 @@ public final class CodeGenerator: @unchecked Sendable {
 
         // Implicit-GEMM NHWC Conv2D: BM=32, BN=64, BK=16, 4 simdgroups (128 threads).
         kernel void \(entryPoint)(
-            device const float* input [[buffer(0)]],
-            device const float* weights [[buffer(1)]],
-            device float* output [[buffer(2)]],
-            constant uint& count [[buffer(3)]],
+        \(sgParams)
             uint3 tgid [[threadgroup_position_in_grid]],
             uint tid [[thread_index_in_threadgroup]],
             uint simd_gid [[simdgroup_index_in_threadgroup]])
@@ -2963,9 +3130,6 @@ public final class CodeGenerator: @unchecked Sendable {
             constexpr uint M_TOTAL = \(M), K_TOTAL = \(K), N_TOTAL = \(N);
             constexpr uint OUT_HW = OUT_H * OUT_W;
 
-            // Single 8 KB shared scratchpad:
-            // - During K-loop: As = smem[0..<512] (32×16), Bs = smem[512..<1536] (16×64)
-            // - During boundary store: Cs = smem[0..<2048] (32×64)
             threadgroup float smem[2048];
             threadgroup float* As = smem;
             threadgroup float* Bs = smem + 512;
@@ -2973,9 +3137,8 @@ public final class CodeGenerator: @unchecked Sendable {
             const uint mBase = tgid.y * 32u;
             const uint nBase = tgid.x * 64u;
 
-            // Precompute im2col output (ob, oh, ow) for this thread's A-load row once.
-            const uint aRow = tid >> 2;          // 0..31
-            const uint aCol0 = (tid & 3u) * 4u;  // 0, 4, 8, 12
+            const uint aRow = tid >> 2;
+            const uint aCol0 = (tid & 3u) * 4u;
             const uint mIdx = mBase + aRow;
             const bool mValid = (mIdx < M_TOTAL);
             const uint ob = mValid ? (mIdx / OUT_HW) : 0u;
@@ -2983,12 +3146,10 @@ public final class CodeGenerator: @unchecked Sendable {
             const uint oh = remHW / OUT_W;
             const uint ow = remHW - oh * OUT_W;
 
-            // B-load coordinates: 128 threads load 16×64 = 1024 floats (2× float4 each).
-            const uint bRow0 = tid >> 4;          // 0..7 (and +8)
-            const uint bCol0 = (tid & 15u) * 4u;  // 0, 4, ..., 60
+            const uint bRow0 = tid >> 4;
+            const uint bCol0 = (tid & 15u) * 4u;
             const bool bColValid = (nBase + bCol0 + 3u < N_TOTAL);
 
-            // 4 simdgroups arranged 2×2: each computes 16×32 via 2×4 float8x8 tiles.
             const uint sgRow = (simd_gid >> 1) * 16u;
             const uint sgCol = (simd_gid & 1u) * 32u;
 
@@ -3003,7 +3164,6 @@ public final class CodeGenerator: @unchecked Sendable {
 
             for (uint kk = 0u; kk < K_TOTAL; kk += 16u) {
         \(loadABlock)
-                // Load Bs[16][64] (2 float4s per thread)
                 #pragma unroll
                 for (uint rStep = 0u; rStep < 16u; rStep += 8u) {
                     const uint kIdx = kk + bRow0 + rStep;
@@ -3040,44 +3200,7 @@ public final class CodeGenerator: @unchecked Sendable {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
 
-            // Store results: fast direct store on interior tiles, shared-staged
-            // bounds-checked store on partial boundary tiles.
-            if (mBase + 32u <= M_TOTAL && nBase + 64u <= N_TOTAL) {
-                device float* c0 = output + size_t(mBase + sgRow) * N_TOTAL + nBase + sgCol;
-                device float* c1 = c0 + 8ul * N_TOTAL;
-                simdgroup_store(acc00, c0 + 0u,  N_TOTAL);
-                simdgroup_store(acc01, c0 + 8u,  N_TOTAL);
-                simdgroup_store(acc02, c0 + 16u, N_TOTAL);
-                simdgroup_store(acc03, c0 + 24u, N_TOTAL);
-                simdgroup_store(acc10, c1 + 0u,  N_TOTAL);
-                simdgroup_store(acc11, c1 + 8u,  N_TOTAL);
-                simdgroup_store(acc12, c1 + 16u, N_TOTAL);
-                simdgroup_store(acc13, c1 + 24u, N_TOTAL);
-            } else {
-                threadgroup float* Cs = smem;
-                threadgroup float* cs0 = Cs + sgRow * 64u + sgCol;
-                threadgroup float* cs1 = cs0 + 8u * 64u;
-                simdgroup_store(acc00, cs0 + 0u,  64);
-                simdgroup_store(acc01, cs0 + 8u,  64);
-                simdgroup_store(acc02, cs0 + 16u, 64);
-                simdgroup_store(acc03, cs0 + 24u, 64);
-                simdgroup_store(acc10, cs1 + 0u,  64);
-                simdgroup_store(acc11, cs1 + 8u,  64);
-                simdgroup_store(acc12, cs1 + 16u, 64);
-                simdgroup_store(acc13, cs1 + 24u, 64);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                // 128 threads cooperatively copy 32×64 = 2048 floats (16 floats/thread)
-                for (uint idx = tid; idx < 2048u; idx += 128u) {
-                    const uint r = idx >> 6;
-                    const uint c = idx & 63u;
-                    const uint gm = mBase + r;
-                    const uint gn = nBase + c;
-                    if (gm < M_TOTAL && gn < N_TOTAL) {
-                        output[size_t(gm) * N_TOTAL + gn] = Cs[idx];
-                    }
-                }
-            }
+        \(sgStoreCode)
         }
         """
         let tuning = TuningConfig(
@@ -3271,12 +3394,11 @@ public final class CodeGenerator: @unchecked Sendable {
         return code
     }
 
-    /// Generates a fused conv + bias + activation kernel. The fusion pass
-    /// only fires for the canonical conv → add(broadcast(bias)) → activation
-    /// chain, so this kernel is dispatched with up to 3 input buffers
-    /// (input, weights, bias). Reuses the same per-output structure as the
-    /// generic conv kernel — bias add + activation are appended to the
-    /// final reduction step before the device write.
+    /// Generates a fused conv + bias + activation kernel.
+    /// Fast path: routes pointwise 1×1 NHWC convs to Metal 4 MPP cooperative-tensor GEMM
+    /// and general NHWC spatial convs to MPP TF32 / simdgroup_float8x8 implicit-GEMM,
+    /// fusing per-channel bias + activation directly in registers / threadgroup memory.
+    /// Falls back to the generic per-output conv kernel for arbitrary layouts/dtypes.
     private func generateFusedConvBiasActSource(
         _ config: ConvBiasActConfig,
         inputShapes: [[Int]],
@@ -3290,10 +3412,35 @@ public final class CodeGenerator: @unchecked Sendable {
         let weightsShape = inputShapes.count > 1 ? inputShapes[1] : []
         let outputShape = outputShapes.first ?? []
 
-        // Start from the generic conv kernel, then patch in bias + activation
-        // around the output write. The conv kernel signature uses buffers
-        // (input, weights, output, count); we need to add a bias buffer when
-        // hasBias and modify the final write line.
+        // 1. Fast pointwise 1×1 MPP cooperative-tensor path with fused epilogue
+        if let fast1x1 = generatePointwise1x1ConvMPPSource(
+            entryPoint: entryPoint,
+            inputShape: inputShape,
+            weightsShape: weightsShape,
+            outputShape: outputShape,
+            attributes: attributes,
+            elementType: elementType,
+            hasBias: config.hasBias,
+            activation: config.activation
+        ) {
+            return fast1x1
+        }
+
+        // 2. Fast spatial implicit-GEMM (MPP TF32 / simdgroup_float8x8) with fused epilogue
+        if let fastSpatial = generateImplicitGemmConv2DSource(
+            entryPoint: entryPoint,
+            inputShape: inputShape,
+            weightsShape: weightsShape,
+            outputShape: outputShape,
+            attributes: attributes,
+            elementType: elementType,
+            hasBias: config.hasBias,
+            activation: config.activation
+        ) {
+            return fastSpatial
+        }
+
+        // 3. Fallback: generic per-output conv kernel with bias + activation patched in
         var convCode = generateConvolutionKernel(
             entryPoint: entryPoint,
             inputShape: inputShape,
@@ -6741,75 +6888,487 @@ public final class CodeGenerator: @unchecked Sendable {
         }
     }
 
-    /// Generates attention source.
+    /// Generates tiled FlashAttention kernel for 4D fp32 self-attention `[B, H, S, D]`.
+    /// Embeds dimensions & scale as compile-time constants so buffer layout is strictly
+    /// `(Q[0], K[1], V[2], output[3])`.
+    /// - When `headDim >= 16 && headDim % 8 == 0 && headDim <= 128`: uses hardware
+    ///   `simdgroup_float8x8` tiled `Q @ K^T` + online softmax + `P @ V` in threadgroup
+    ///   memory (BQ=32, BK=32 for D<=64; BQ=16, BK=16 for 64<D<=128).
+    /// - Otherwise: uses a simdgroup-per-query online-softmax kernel (exact for all shapes).
     private func generateAttentionSource(_ config: AttentionConfig, inputShapes: [[Int]]) -> (String, String, TuningConfig?) {
+        let qShape = inputShapes.first ?? []
+        let batch = qShape.count >= 4 ? qShape[0] : 1
+        let numHeads = qShape.count >= 4 ? qShape[1] : (qShape.count == 3 ? qShape[0] : config.numHeads)
+        let seqLen = qShape.count >= 2 ? qShape[qShape.count - 2] : 1
+        let headDim = qShape.last ?? config.headDim
+        let scale = config.scale ?? (1.0 / Float(max(headDim, 1)).squareRoot())
+        let isCausal = config.causalMask
+        let exactFp32 = ProcessInfo.processInfo.environment["METALHLO_EXACT_FP32"] == "1"
+
+        // Metal 4 MPP TF32 FlashAttention-2 for D == 64:
+        // - BQ=32, BK=64, D=64, 4 simdgroups (128 threads), only 8.25 KB smem (Ss + rowAlpha/rowInvL)!
+        // - Q, K, V read directly via MPP hardware-accelerated device tensors (zero Qs/KVs smem copies!).
+        // - Output accumulator cO stays 100% in MPP cooperative-tensor registers across all K/V tiles.
+        // - Only 2 barriers per 64-key tile (2x fewer tiles & barriers than BK=32).
+        if supportsMetalPerformancePrimitives() && !exactFp32 && headDim == 64 {
+            let bq = 32
+            let bk = 64
+            let blockSize = 128
+            let causalLimitExpr = isCausal ? "min(mBase + 32u, SEQ_LEN)" : "SEQ_LEN"
+            let causalCheck0 = isCausal ? " || (kCol0 > (mBase + sgRow + r))" : ""
+            let causalCheck1 = isCausal ? " || (kCol1 > (mBase + sgRow + r))" : ""
+
+            let source = """
+            #include <metal_stdlib>
+            #include <metal_tensor>
+            #include <metal_cooperative_tensor>
+            #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+            using namespace metal;
+            using namespace mpp::tensor_ops;
+
+            // FlashAttention-2 via Metal 4 MPP TF32 (BQ=32, BK=64, D=64, NSG=4, 8.25 KB smem, causal=\(isCausal))
+            kernel void kernel_attention(
+                device float* Q [[buffer(0)]],
+                device float* K [[buffer(1)]],
+                device float* V [[buffer(2)]],
+                device float* output [[buffer(3)]],
+                uint3 tgid [[threadgroup_position_in_grid]],
+                uint simd_gid [[simdgroup_index_in_threadgroup]],
+                uint simd_lane [[thread_index_in_simdgroup]])
+            {
+                constexpr uint NUM_HEADS = \(numHeads);
+                constexpr uint SEQ_LEN = \(seqLen);
+                constexpr uint HEAD_DIM = 64u;
+                constexpr uint BQ = 32u;
+                constexpr uint BK = 64u;
+                constexpr float SCALE = \(String(format: "%.9g", scale))f;
+
+                const uint mBase = tgid.x * BQ;
+                const uint head = tgid.y;
+                const uint b = tgid.z;
+                if (mBase >= SEQ_LEN) return;
+
+                const size_t headOffset = (size_t(b) * NUM_HEADS + head) * SEQ_LEN * HEAD_DIM;
+                device float* qHead = Q + headOffset;
+                device float* kHead = K + headOffset;
+                device float* vHead = V + headOffset;
+                device float* oHead = output + headOffset;
+
+                threadgroup float Ss[32 * 64];
+                threadgroup float rowAlpha[32];
+                threadgroup float rowInvL[32];
+
+                tensor<device float, dextents<int32_t, 2>, tensor_inline> tQ(
+                    qHead, dextents<int32_t, 2>{64, int32_t(SEQ_LEN)});
+                tensor<device float, dextents<int32_t, 2>, tensor_inline> tK(
+                    kHead, dextents<int32_t, 2>{64, int32_t(SEQ_LEN)});
+                tensor<device float, dextents<int32_t, 2>, tensor_inline> tV(
+                    vHead, dextents<int32_t, 2>{64, int32_t(SEQ_LEN)});
+                tensor<device float, dextents<int32_t, 2>, tensor_inline> tO(
+                    oHead, dextents<int32_t, 2>{64, int32_t(SEQ_LEN)});
+                tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tPs(
+                    Ss, dextents<int32_t, 2>{64, 32});
+
+                constexpr auto descQK = matmul2d_descriptor(
+                    32, 64, 32,
+                    false, true,
+                    true,
+                    matmul2d_descriptor::mode::multiply_accumulate);
+                matmul2d<descQK, execution_simdgroups<4>> opQK;
+
+                constexpr auto descPV = matmul2d_descriptor(
+                    32, 64, 32,
+                    false, false,
+                    true,
+                    matmul2d_descriptor::mode::multiply_accumulate);
+                matmul2d<descPV, execution_simdgroups<4>> opPV;
+
+                auto sP0Init = tPs.slice(0, 0);
+                auto sV0Init = tV.slice(0, 0);
+                auto cO = opPV.get_destination_cooperative_tensor<decltype(sP0Init), decltype(sV0Init), float>();
+                for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+                    cO[i] = 0.0f;
+                }
+
+                auto sQ0 = tQ.slice(0, mBase);
+                auto sQ1 = tQ.slice(32, mBase);
+
+                const uint sgRow = simd_gid * 8u;
+                float mRow[8];
+                float lRow[8];
+                #pragma unroll
+                for (uint r = 0u; r < 8u; ++r) {
+                    mRow[r] = -INFINITY;
+                    lRow[r] = 0.0f;
+                }
+
+                const uint kLimit = \(causalLimitExpr);
+                for (uint kBase = 0u; kBase < kLimit; kBase += BK) {
+                    // 1. S[32, 64] = Q[mBase..+32, 0..64] @ K[kBase..+64, 0..64]^T directly from device
+                    auto sK0 = tK.slice(0, kBase);
+                    auto sK1 = tK.slice(32, kBase);
+                    auto cS = opQK.get_destination_cooperative_tensor<decltype(sQ0), decltype(sK0), float>();
+                    for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
+                        cS[i] = 0.0f;
+                    }
+                    opQK.run(sQ0, sK0, cS);
+                    opQK.run(sQ1, sK1, cS);
+
+                    for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
+                        if (cS.is_valid_element(i)) {
+                            auto coord = cS.get_multidimensional_index(i);
+                            Ss[uint(coord[1]) * 64u + uint(coord[0])] = cS[i] * SCALE;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    // 2. Online softmax over BK=64 (2 cols per lane: simd_lane and simd_lane + 32)
+                    #pragma unroll
+                    for (uint r = 0u; r < 8u; ++r) {
+                        const uint kCol0 = kBase + simd_lane;
+                        const uint kCol1 = kBase + simd_lane + 32u;
+                        float v0 = -INFINITY;
+                        float v1 = -INFINITY;
+                        if (kCol0 < SEQ_LEN && !(false\(causalCheck0))) {
+                            v0 = Ss[(sgRow + r) * 64u + simd_lane];
+                        }
+                        if (kCol1 < SEQ_LEN && !(false\(causalCheck1))) {
+                            v1 = Ss[(sgRow + r) * 64u + simd_lane + 32u];
+                        }
+                        const float tileMax = simd_max(max(v0, v1));
+                        const float oldM = mRow[r];
+                        const float newM = max(oldM, tileMax);
+                        const float alpha = (oldM == -INFINITY || newM == -INFINITY) ? 0.0f : exp(oldM - newM);
+                        const float p0 = (v0 == -INFINITY || newM == -INFINITY) ? 0.0f : exp(v0 - newM);
+                        const float p1 = (v1 == -INFINITY || newM == -INFINITY) ? 0.0f : exp(v1 - newM);
+                        const float tileSum = simd_sum(p0 + p1);
+                        lRow[r] = lRow[r] * alpha + tileSum;
+                        mRow[r] = newM;
+                        Ss[(sgRow + r) * 64u + simd_lane] = p0;
+                        Ss[(sgRow + r) * 64u + simd_lane + 32u] = p1;
+                        if (simd_lane == 0u) {
+                            rowAlpha[sgRow + r] = alpha;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    // 3. Rescale register-resident cO in-place and accumulate cO += P[32,64] @ V[kBase..+64, 0..64]
+                    if (kBase > 0u) {
+                        for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+                            if (cO.is_valid_element(i)) {
+                                auto coord = cO.get_multidimensional_index(i);
+                                cO[i] *= rowAlpha[uint(coord[1])];
+                            }
+                        }
+                    }
+                    auto sP0 = tPs.slice(0, 0);
+                    auto sV0 = tV.slice(0, kBase);
+                    opPV.run(sP0, sV0, cO);
+                    if (kBase + 32u < kLimit) {
+                        auto sP1 = tPs.slice(32, 0);
+                        auto sV1 = tV.slice(0, kBase + 32u);
+                        opPV.run(sP1, sV1, cO);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                // 4. Normalize register-resident cO by 1 / lRow and store directly to device memory
+                if (simd_lane == 0u) {
+                    #pragma unroll
+                    for (uint r = 0u; r < 8u; ++r) {
+                        rowInvL[sgRow + r] = (lRow[r] > 0.0f) ? (1.0f / lRow[r]) : 0.0f;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+                    if (cO.is_valid_element(i)) {
+                        auto coord = cO.get_multidimensional_index(i);
+                        cO[i] *= rowInvL[uint(coord[1])];
+                    }
+                }
+                auto mO = tO.slice(0, mBase);
+                cO.store(mO);
+            }
+            """
+            let tuning = TuningConfig(
+                tileM: bq,
+                tileN: bk,
+                tileK: nil,
+                blockSize: blockSize,
+                useSharedMemory: false,
+                useSIMDGroups: true
+            )
+            return (source, "kernel_attention", tuning)
+        }
+
+        if headDim >= 16 && headDim % 8 == 0 && headDim <= 128 {
+            let bq = (headDim <= 64) ? 32 : 16
+            let bk = (headDim <= 64) ? 32 : 16
+            let nsg = (headDim <= 64) ? 4 : 2
+            let blockSize = nsg * 32
+            let dTiles = headDim / 8
+            let kTiles = bk / 8
+            let totalQElems = bq * headDim
+            let totalKVElems = bk * headDim
+            let qVec4Count = totalQElems / 4
+            let kvVec4Count = totalKVElems / 4
+
+            var qkAccumLines = ""
+            for j in 0..<kTiles {
+                qkAccumLines += "            simdgroup_float8x8 s\(j) = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+            }
+            var qkLoopLines = ""
+            for j in 0..<kTiles {
+                qkLoopLines += "                simdgroup_load(kT, KVs + (\(j * 8)u) * HEAD_DIM + d, HEAD_DIM, ulong2(0, 0), true);\n"
+                qkLoopLines += "                simdgroup_multiply_accumulate(s\(j), qT, kT, s\(j));\n"
+            }
+            var qkStoreLines = ""
+            for j in 0..<kTiles {
+                qkStoreLines += "            simdgroup_store(s\(j), Ss + sgRow * BK + \(j * 8)u, BK);\n"
+            }
+
+            var pvLoopLines = ""
+            for dj in 0..<dTiles {
+                pvLoopLines += """
+                            {
+                                simdgroup_float8x8 oT;
+                                simdgroup_load(oT, Os + sgRow * HEAD_DIM + \(dj * 8)u, HEAD_DIM);
+                                #pragma unroll
+                                for (uint kk = 0u; kk < BK; kk += 8u) {
+                                    simdgroup_float8x8 pT, vT;
+                                    simdgroup_load(pT, Ss + sgRow * BK + kk, BK);
+                                    simdgroup_load(vT, KVs + kk * HEAD_DIM + \(dj * 8)u, HEAD_DIM);
+                                    simdgroup_multiply_accumulate(oT, pT, vT, oT);
+                                }
+                                simdgroup_store(oT, Os + sgRow * HEAD_DIM + \(dj * 8)u, HEAD_DIM);
+                            }
+
+                """
+            }
+
+            let causalLimitExpr = isCausal ? "min(mBase + BQ, SEQ_LEN)" : "SEQ_LEN"
+            let causalMaskCheck = isCausal ? " || (kCol > (mBase + sgRow + r))" : ""
+
+            let source = """
+            #include <metal_stdlib>
+            #include <metal_simdgroup_matrix>
+            using namespace metal;
+
+            // Tiled FlashAttention (BQ=\(bq), BK=\(bk), D=\(headDim), NSG=\(nsg), causal=\(isCausal))
+            kernel void kernel_attention(
+                device const float* Q [[buffer(0)]],
+                device const float* K [[buffer(1)]],
+                device const float* V [[buffer(2)]],
+                device float* output [[buffer(3)]],
+                uint3 tgid [[threadgroup_position_in_grid]],
+                uint tid [[thread_index_in_threadgroup]],
+                uint simd_gid [[simdgroup_index_in_threadgroup]],
+                uint simd_lane [[thread_index_in_simdgroup]])
+            {
+                constexpr uint BATCH = \(batch);
+                constexpr uint NUM_HEADS = \(numHeads);
+                constexpr uint SEQ_LEN = \(seqLen);
+                constexpr uint HEAD_DIM = \(headDim);
+                constexpr uint BQ = \(bq);
+                constexpr uint BK = \(bk);
+                constexpr uint BLOCK_SIZE = \(blockSize);
+                constexpr float SCALE = \(String(format: "%.9g", scale))f;
+                (void)BATCH;
+
+                const uint mBase = tgid.x * BQ;
+                const uint head = tgid.y;
+                const uint b = tgid.z;
+                if (mBase >= SEQ_LEN) return;
+
+                const size_t headOffset = (size_t(b) * NUM_HEADS + head) * SEQ_LEN * HEAD_DIM;
+                device const float* qHead = Q + headOffset;
+                device const float* kHead = K + headOffset;
+                device const float* vHead = V + headOffset;
+                device float* oHead = output + headOffset;
+
+                threadgroup float Qs[BQ * HEAD_DIM];
+                threadgroup float KVs[BK * HEAD_DIM];
+                threadgroup float Os[BQ * HEAD_DIM];
+                threadgroup float Ss[BQ * BK];
+
+                // 1. Load Q tile [BQ, HEAD_DIM] and zero Os [BQ, HEAD_DIM] cooperatively via float4
+                for (uint vIdx = tid; vIdx < \(qVec4Count)u; vIdx += BLOCK_SIZE) {
+                    const uint elem = vIdx * 4u;
+                    const uint r = elem / HEAD_DIM;
+                    const uint c = elem - r * HEAD_DIM;
+                    float4 q4 = float4(0.0f);
+                    if (mBase + r < SEQ_LEN) {
+                        q4 = *reinterpret_cast<const device float4*>(qHead + size_t(mBase + r) * HEAD_DIM + c);
+                    }
+                    *reinterpret_cast<threadgroup float4*>(Qs + elem) = q4;
+                    *reinterpret_cast<threadgroup float4*>(Os + elem) = float4(0.0f);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint sgRow = simd_gid * 8u;
+                float mRow[8];
+                float lRow[8];
+                #pragma unroll
+                for (uint r = 0u; r < 8u; ++r) {
+                    mRow[r] = -INFINITY;
+                    lRow[r] = 0.0f;
+                }
+
+                const uint kLimit = \(causalLimitExpr);
+                for (uint kBase = 0u; kBase < kLimit; kBase += BK) {
+                    // 2. Load K tile [BK, HEAD_DIM] into KVs
+                    for (uint vIdx = tid; vIdx < \(kvVec4Count)u; vIdx += BLOCK_SIZE) {
+                        const uint elem = vIdx * 4u;
+                        const uint r = elem / HEAD_DIM;
+                        const uint c = elem - r * HEAD_DIM;
+                        float4 k4 = float4(0.0f);
+                        if (kBase + r < SEQ_LEN) {
+                            k4 = *reinterpret_cast<const device float4*>(kHead + size_t(kBase + r) * HEAD_DIM + c);
+                        }
+                        *reinterpret_cast<threadgroup float4*>(KVs + elem) = k4;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    // 3. S = Qs @ Ks^T using simdgroup_float8x8
+            \(qkAccumLines)
+                    for (uint d = 0u; d < HEAD_DIM; d += 8u) {
+                        simdgroup_float8x8 qT, kT;
+                        simdgroup_load(qT, Qs + sgRow * HEAD_DIM + d, HEAD_DIM);
+            \(qkLoopLines)
+                    }
+            \(qkStoreLines)
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    // 4. Online softmax on Ss[sgRow..+8, 0..BK] + rescale Os[sgRow..+8, 0..HEAD_DIM]
+                    //    and load V tile [BK, HEAD_DIM] into KVs (reusing KVs safely after barrier).
+                    #pragma unroll
+                    for (uint r = 0u; r < 8u; ++r) {
+                        const uint kCol = kBase + simd_lane;
+                        float val = -INFINITY;
+                        if (simd_lane < BK && kCol < SEQ_LEN && !(false\(causalMaskCheck))) {
+                            val = Ss[(sgRow + r) * BK + simd_lane] * SCALE;
+                        }
+                        const float tileMax = simd_max(val);
+                        const float oldM = mRow[r];
+                        const float newM = max(oldM, tileMax);
+                        const float alpha = (oldM == -INFINITY || newM == -INFINITY) ? 0.0f : exp(oldM - newM);
+                        const float p = (val == -INFINITY || newM == -INFINITY) ? 0.0f : exp(val - newM);
+                        const float tileSum = simd_sum(p);
+                        lRow[r] = lRow[r] * alpha + tileSum;
+                        mRow[r] = newM;
+                        if (simd_lane < BK) {
+                            Ss[(sgRow + r) * BK + simd_lane] = p;
+                        }
+                        for (uint d = simd_lane; d < HEAD_DIM; d += 32u) {
+                            Os[(sgRow + r) * HEAD_DIM + d] *= alpha;
+                        }
+                    }
+
+                    // Load V tile into KVs
+                    for (uint vIdx = tid; vIdx < \(kvVec4Count)u; vIdx += BLOCK_SIZE) {
+                        const uint elem = vIdx * 4u;
+                        const uint r = elem / HEAD_DIM;
+                        const uint c = elem - r * HEAD_DIM;
+                        float4 v4 = float4(0.0f);
+                        if (kBase + r < SEQ_LEN) {
+                            v4 = *reinterpret_cast<const device float4*>(vHead + size_t(kBase + r) * HEAD_DIM + c);
+                        }
+                        *reinterpret_cast<threadgroup float4*>(KVs + elem) = v4;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    // 5. Os += P @ V using simdgroup_float8x8
+            \(pvLoopLines)
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                // 6. Finalize Os / lRow and write output [BQ, HEAD_DIM]
+                #pragma unroll
+                for (uint r = 0u; r < 8u; ++r) {
+                    const uint qRow = mBase + sgRow + r;
+                    if (qRow < SEQ_LEN) {
+                        const float invL = (lRow[r] > 0.0f) ? (1.0f / lRow[r]) : 0.0f;
+                        for (uint d = simd_lane; d < HEAD_DIM; d += 32u) {
+                            oHead[size_t(qRow) * HEAD_DIM + d] = Os[(sgRow + r) * HEAD_DIM + d] * invL;
+                        }
+                    }
+                }
+            }
+            """
+            let tuning = TuningConfig(
+                tileM: bq,
+                tileN: bk,
+                tileK: nil,
+                blockSize: blockSize,
+                useSharedMemory: false,
+                useSIMDGroups: true
+            )
+            return (source, "kernel_attention", tuning)
+        }
+
+        // Exact fallback for arbitrary headDim (e.g. small non-multiple-of-8 test shapes):
+        // 1 simdgroup (32 threads) per query row with online softmax.
         let source = """
         #include <metal_stdlib>
         using namespace metal;
 
-        // Flash Attention kernel
         kernel void kernel_attention(
             device const float* Q [[buffer(0)]],
             device const float* K [[buffer(1)]],
             device const float* V [[buffer(2)]],
             device float* output [[buffer(3)]],
-            constant uint& seqLen [[buffer(4)]],
-            constant uint& headDim [[buffer(5)]],
-            constant float& scale [[buffer(6)]],
-            uint3 gid [[thread_position_in_grid]])
+            uint3 tgid [[threadgroup_position_in_grid]],
+            uint simd_lane [[thread_index_in_simdgroup]])
         {
-            uint batch = gid.z;
-            uint head = gid.y;
-            uint queryIdx = gid.x;
+            constexpr uint NUM_HEADS = \(numHeads);
+            constexpr uint SEQ_LEN = \(seqLen);
+            constexpr uint HEAD_DIM = \(headDim);
+            constexpr float SCALE = \(String(format: "%.9g", scale))f;
 
-            if (queryIdx >= seqLen) return;
+            const uint queryIdx = tgid.x;
+            const uint head = tgid.y;
+            const uint batch = tgid.z;
+            if (queryIdx >= SEQ_LEN) return;
 
-            uint headOffset = (batch * \(config.numHeads) + head) * seqLen * headDim;
+            const size_t headOffset = (size_t(batch) * NUM_HEADS + head) * SEQ_LEN * HEAD_DIM;
+            const uint kLimit = \(isCausal ? "min(queryIdx + 1u, SEQ_LEN)" : "SEQ_LEN");
 
-            // Compute attention scores and output for this query position
+            // Pass 1: find max score and sum of exp via simd_sum over HEAD_DIM
             float maxScore = -INFINITY;
             float sumExp = 0.0f;
-
-            // First pass: find max score
-            for (uint k = 0; k < seqLen; k++) {
-                \(config.causalMask ? "if (k > queryIdx) continue;" : "")
-                float score = 0.0f;
-                for (uint d = 0; d < headDim; d++) {
-                    score += Q[headOffset + queryIdx * headDim + d] * K[headOffset + k * headDim + d];
+            for (uint k = 0u; k < kLimit; ++k) {
+                float partial = 0.0f;
+                for (uint d = simd_lane; d < HEAD_DIM; d += 32u) {
+                    partial = fma(Q[headOffset + size_t(queryIdx) * HEAD_DIM + d],
+                                  K[headOffset + size_t(k) * HEAD_DIM + d], partial);
                 }
-                score *= scale;
-                maxScore = max(maxScore, score);
+                float score = simd_sum(partial) * SCALE;
+                float newMax = max(maxScore, score);
+                sumExp = sumExp * ((maxScore == -INFINITY) ? 0.0f : exp(maxScore - newMax)) + exp(score - newMax);
+                maxScore = newMax;
             }
+            const float invSum = (sumExp > 0.0f) ? (1.0f / sumExp) : 0.0f;
 
-            // Second pass: compute softmax denominator
-            for (uint k = 0; k < seqLen; k++) {
-                \(config.causalMask ? "if (k > queryIdx) continue;" : "")
-                float score = 0.0f;
-                for (uint d = 0; d < headDim; d++) {
-                    score += Q[headOffset + queryIdx * headDim + d] * K[headOffset + k * headDim + d];
-                }
-                score = exp((score * scale) - maxScore);
-                sumExp += score;
+            // Pass 2: weighted sum of V
+            for (uint d = simd_lane; d < HEAD_DIM; d += 32u) {
+                output[headOffset + size_t(queryIdx) * HEAD_DIM + d] = 0.0f;
             }
-
-            // Third pass: compute weighted sum
-            for (uint d = 0; d < headDim; d++) {
-                float acc = 0.0f;
-                for (uint k = 0; k < seqLen; k++) {
-                    \(config.causalMask ? "if (k > queryIdx) continue;" : "")
-                    float score = 0.0f;
-                    for (uint dd = 0; dd < headDim; dd++) {
-                        score += Q[headOffset + queryIdx * headDim + dd] * K[headOffset + k * headDim + dd];
-                    }
-                    score = exp((score * scale) - maxScore) / sumExp;
-                    acc += score * V[headOffset + k * headDim + d];
+            for (uint k = 0u; k < kLimit; ++k) {
+                float partial = 0.0f;
+                for (uint d = simd_lane; d < HEAD_DIM; d += 32u) {
+                    partial = fma(Q[headOffset + size_t(queryIdx) * HEAD_DIM + d],
+                                  K[headOffset + size_t(k) * HEAD_DIM + d], partial);
                 }
-                output[headOffset + queryIdx * headDim + d] = acc;
+                float w = exp(simd_sum(partial) * SCALE - maxScore) * invSum;
+                for (uint d = simd_lane; d < HEAD_DIM; d += 32u) {
+                    output[headOffset + size_t(queryIdx) * HEAD_DIM + d] += w * V[headOffset + size_t(k) * HEAD_DIM + d];
+                }
             }
         }
         """
-
-        return (source, "kernel_attention", TuningConfig.attention)
+        return (source, "kernel_attention", TuningConfig(blockSize: 32, useSIMDGroups: false))
     }
 
     /// Generates multi-head attention source.
@@ -7236,6 +7795,86 @@ public final class CodeGenerator: @unchecked Sendable {
         let K = lhsShape.count >= 2 ? (config.transA ? lhsShape[lhsShape.count - 2] : lhsShape[lhsShape.count - 1]) : 0
         let N = rhsShape.count >= 2 ? (config.transB ? rhsShape[rhsShape.count - 2] : rhsShape[rhsShape.count - 1]) : 0
 
+        // Fast multi-TG GEMV + Bias + Activation for M == 1, N >= 32 (e.g. MLP-INF-001 layer 1).
+        // One simdgroup (32 threads) computes 4 consecutive output columns using coalesced
+        // float4 reads on both A and B, eliminating the separate bias+act dispatch while
+        // saturating all GPU cores (ceildiv(N, 4) TGs).
+        if !config.transA && !config.transB && M == 1 && N >= 32 && K >= 32 && K % 4 == 0 && !rhsShape.isEmpty {
+            let biasExpr0 = config.hasBias ? " + bias[col0]" : ""
+            let biasExpr1 = config.hasBias ? " + bias[col0 + 1u]" : ""
+            let biasExpr2 = config.hasBias ? " + bias[col0 + 2u]" : ""
+            let biasExpr3 = config.hasBias ? " + bias[col0 + 3u]" : ""
+            let source = """
+            #include <metal_stdlib>
+            using namespace metal;
+
+            kernel void kernel_matmul_bias_act(
+                device const float* A [[buffer(0)]],
+                device const float* B [[buffer(1)]],
+                device const float* bias [[buffer(2)]],
+                device float* C [[buffer(3)]],
+                constant uint& M [[buffer(4)]],
+                constant uint& N [[buffer(5)]],
+                constant uint& K [[buffer(6)]],
+                uint tgid [[threadgroup_position_in_grid]],
+                uint simd_lane [[thread_index_in_simdgroup]])
+            {
+                (void)M;
+                const uint col0 = tgid * 4u;
+                if (col0 >= N) return;
+
+                if (col0 + 3u < N && (N % 4u == 0u)) {
+                    float4 acc = float4(0.0f);
+                    for (uint k = simd_lane * 4u; k < K; k += 128u) {
+                        float4 a4 = *reinterpret_cast<const device float4*>(A + k);
+                        acc = fma(a4.x, *reinterpret_cast<const device float4*>(B + (k + 0u) * N + col0), acc);
+                        acc = fma(a4.y, *reinterpret_cast<const device float4*>(B + (k + 1u) * N + col0), acc);
+                        acc = fma(a4.z, *reinterpret_cast<const device float4*>(B + (k + 2u) * N + col0), acc);
+                        acc = fma(a4.w, *reinterpret_cast<const device float4*>(B + (k + 3u) * N + col0), acc);
+                    }
+                    float s0 = simd_sum(acc.x);
+                    float s1 = simd_sum(acc.y);
+                    float s2 = simd_sum(acc.z);
+                    float s3 = simd_sum(acc.w);
+                    if (simd_lane == 0u) {
+                        float x;
+                        x = s0\(biasExpr0); C[col0 + 0u] = \(activationCode);
+                        x = s1\(biasExpr1); C[col0 + 1u] = \(activationCode);
+                        x = s2\(biasExpr2); C[col0 + 2u] = \(activationCode);
+                        x = s3\(biasExpr3); C[col0 + 3u] = \(activationCode);
+                    }
+                } else {
+                    for (uint c = col0; c < min(col0 + 4u, N); ++c) {
+                        float acc = 0.0f;
+                        for (uint k = simd_lane * 4u; k < K; k += 128u) {
+                            float4 a4 = *reinterpret_cast<const device float4*>(A + k);
+                            acc = fma(a4.x, B[(k + 0u) * N + c], acc);
+                            acc = fma(a4.y, B[(k + 1u) * N + c], acc);
+                            acc = fma(a4.z, B[(k + 2u) * N + c], acc);
+                            acc = fma(a4.w, B[(k + 3u) * N + c], acc);
+                        }
+                        float s = simd_sum(acc);
+                        if (simd_lane == 0u) {
+                            float x = s\(config.hasBias ? " + bias[c]" : "");
+                            C[c] = \(activationCode);
+                        }
+                    }
+                }
+            }
+            """
+            let tuning = TuningConfig(
+                tileM: nil,
+                tileN: nil,
+                tileK: nil,
+                blockSize: 32,
+                useSharedMemory: false,
+                useSIMDGroups: true,
+                useGEMV: true,
+                gemvNWrites: 4
+            )
+            return (source, "kernel_matmul_bias_act", tuning)
+        }
+
         // Fast split-K SIMD-per-output kernel for small-N linear projections
         // (e.g. final MLP classifier [32/128, 256] @ [256, 10] + bias).
         // Each simdgroup (32 threads) cooperatively computes one output element
@@ -7443,11 +8082,14 @@ public final class CodeGenerator: @unchecked Sendable {
         return (source, "kernel_matmul_bias_act", TuningConfig(useSharedMemory: false))
     }
 
-    /// Generates GELU source.
+    /// Generates vectorized float4 GELU source (4 elements per thread with tail guard).
     private func generateGELUSource(approximate: Bool, inputShapes: [[Int]]) -> (String, String, TuningConfig?) {
-        let geluCode = approximate
+        let geluScalar = approximate
             ? "x * 0.5f * (1.0f + tanh(0.7978845608f * (x + 0.044715f * x * x * x)))"
             : "x * 0.5f * (1.0f + erf(x * 0.7071067811865475f))"
+        let geluVec4 = approximate
+            ? "v * 0.5f * (1.0f + tanh(0.7978845608f * (v + 0.044715f * v * v * v)))"
+            : "float4(\(geluScalar.replacingOccurrences(of: "x", with: "v.x")), \(geluScalar.replacingOccurrences(of: "x", with: "v.y")), \(geluScalar.replacingOccurrences(of: "x", with: "v.z")), \(geluScalar.replacingOccurrences(of: "x", with: "v.w")))"
 
         let source = """
         #include <metal_stdlib>
@@ -7459,16 +8101,23 @@ public final class CodeGenerator: @unchecked Sendable {
             constant uint& count [[buffer(2)]],
             uint tid [[thread_position_in_grid]])
         {
-            if (tid >= count) return;
-            float x = input[tid];
-            output[tid] = \(geluCode);
+            uint base = tid * 4u;
+            if (base + 3u < count) {
+                float4 v = *reinterpret_cast<const device float4*>(input + base);
+                *reinterpret_cast<device float4*>(output + base) = \(geluVec4);
+            } else {
+                for (uint i = base; i < count && i < base + 4u; ++i) {
+                    float x = input[i];
+                    output[i] = \(geluScalar);
+                }
+            }
         }
         """
 
-        return (source, "kernel_gelu", nil)
+        return (source, "kernel_gelu", TuningConfig(elementsPerThread: 4))
     }
 
-    /// Generates SiLU source.
+    /// Generates vectorized float4 SiLU source (4 elements per thread with tail guard).
     private func generateSiLUSource(inputShapes: [[Int]]) -> (String, String, TuningConfig?) {
         let source = """
         #include <metal_stdlib>
@@ -7480,13 +8129,20 @@ public final class CodeGenerator: @unchecked Sendable {
             constant uint& count [[buffer(2)]],
             uint tid [[thread_position_in_grid]])
         {
-            if (tid >= count) return;
-            float x = input[tid];
-            output[tid] = x / (1.0f + exp(-x));
+            uint base = tid * 4u;
+            if (base + 3u < count) {
+                float4 v = *reinterpret_cast<const device float4*>(input + base);
+                *reinterpret_cast<device float4*>(output + base) = v / (1.0f + exp(-v));
+            } else {
+                for (uint i = base; i < count && i < base + 4u; ++i) {
+                    float x = input[i];
+                    output[i] = x / (1.0f + exp(-x));
+                }
+            }
         }
         """
 
-        return (source, "kernel_silu", nil)
+        return (source, "kernel_silu", TuningConfig(elementsPerThread: 4))
     }
 
     /// Generates the fused-elementwise chain kernel from an SSA-DAG chain.
@@ -8207,13 +8863,318 @@ public final class CodeGenerator: @unchecked Sendable {
         }
     }
 
-    /// Generates FFN source.
+    /// Generates true, exact single-pass 2-layer FFN kernel:
+    ///   `Y[M, O] = act(X[M, K] @ W1[K, H] [+ b1[H]]) @ W2[H, O] [+ b2[O]]`
+    /// Eliminates hidden-layer DRAM traffic and second kernel launch completely.
+    /// Buffer order (matching `FFNFusionPass`):
+    ///   0: X, 1: W1, 2: W2, [optional b1], [optional b2], last: Y.
     private func generateFFNSource(_ config: FFNConfig, inputShapes: [[Int]]) -> (String, String, TuningConfig?) {
-        // For now, generate separate kernels - full fusion would be more complex
-        return generateMatMulBiasActSource(
-            MatMulConfig(activation: config.activation),
-            inputShapes: inputShapes
+        let xShape = inputShapes.count > 0 ? inputShapes[0] : [1, max(config.hiddenDim, 1)]
+        let w1Shape = inputShapes.count > 1 ? inputShapes[1] : [max(config.hiddenDim, 1), max(config.intermediateDim, 1)]
+        let w2Shape = inputShapes.count > 2 ? inputShapes[2] : [max(config.intermediateDim, 1), 1]
+
+        let M = xShape.count >= 2 ? xShape[0] : 1
+        let K = xShape.count >= 2 ? xShape[1] : (xShape.first ?? 1)
+        let H = w1Shape.count >= 2 ? w1Shape[1] : config.intermediateDim
+        let O = w2Shape.count >= 2 ? w2Shape[1] : 1
+
+        let actExpr: String
+        switch config.activation {
+        case .relu: actExpr = "max(x, 0.0f)"
+        case .gelu, .geluApproximate:
+            actExpr = "x * 0.5f * (1.0f + tanh(0.7978845608f * (x + 0.044715f * x * x * x)))"
+        case .silu: actExpr = "x / (1.0f + exp(-x))"
+        case .tanh: actExpr = "tanh(x)"
+        case .sigmoid: actExpr = "1.0f / (1.0f + exp(-x))"
+        case .none: actExpr = "x"
+        }
+
+        // Build buffer parameter list dynamically matching FFNFusionPass operand order
+        var bufIdx = 3
+        var biasParams = ""
+        if config.hasBias1 {
+            biasParams += "    device const float* b1 [[buffer(\(bufIdx))]],\n"
+            bufIdx += 1
+        }
+        if config.hasBias2 {
+            biasParams += "    device const float* b2 [[buffer(\(bufIdx))]],\n"
+            bufIdx += 1
+        }
+        let outIdx = bufIdx
+        let b1Add = config.hasBias1 ? " + b1[h]" : ""
+        let b1TileAdd = config.hasBias1 ? " + b1[hBase + col]" : ""
+        let b2Add = config.hasBias2 ? " + b2[o]" : ""
+        let b2ColAdd = config.hasBias2 ? " + b2[c]" : ""
+
+        // Path 1: M == 1 GEMV-FFN — 1 threadgroup of 256 threads (8 simdgroups).
+        // Phase 1 computes Hs[H] = act(X @ W1 + b1) in threadgroup memory;
+        // Phase 2 computes Y[O] = Hs @ W2 + b2 directly in registers.
+        if M == 1 && H <= 4096 && K % 4 == 0 && H % 4 == 0 {
+            let source = """
+            #include <metal_stdlib>
+            using namespace metal;
+
+            kernel void kernel_fused_ffn(
+                device const float* X [[buffer(0)]],
+                device const float* W1 [[buffer(1)]],
+                device const float* W2 [[buffer(2)]],
+            \(biasParams)    device float* Y [[buffer(\(outIdx))]],
+                uint simd_gid [[simdgroup_index_in_threadgroup]],
+                uint simd_lane [[thread_index_in_simdgroup]])
+            {
+                constexpr uint K_DIM = \(K);
+                constexpr uint H_DIM = \(H);
+                constexpr uint O_DIM = \(O);
+
+                threadgroup float Hs[H_DIM];
+
+                // Phase 1: Hs[h] = act(dot(X, W1[:, h]) + b1[h])
+                for (uint h = simd_gid; h < H_DIM; h += 8u) {
+                    float acc = 0.0f;
+                    device const float* wCol = W1 + h;
+                    for (uint k = simd_lane * 4u; k < K_DIM; k += 128u) {
+                        float4 x4 = *reinterpret_cast<const device float4*>(X + k);
+                        const uint off = k * H_DIM;
+                        acc = fma(x4.x, wCol[off], acc);
+                        acc = fma(x4.y, wCol[off + H_DIM], acc);
+                        acc = fma(x4.z, wCol[off + 2u * H_DIM], acc);
+                        acc = fma(x4.w, wCol[off + 3u * H_DIM], acc);
+                    }
+                    float s = simd_sum(acc);
+                    if (simd_lane == 0u) {
+                        float x = s\(b1Add);
+                        Hs[h] = \(actExpr);
+                    }
+                }
+
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                // Phase 2: Y[o] = dot(Hs, W2[:, o]) + b2[o]
+                for (uint o = simd_gid; o < O_DIM; o += 8u) {
+                    float acc = 0.0f;
+                    device const float* w2Col = W2 + o;
+                    for (uint h = simd_lane * 4u; h < H_DIM; h += 128u) {
+                        float4 h4 = *reinterpret_cast<threadgroup float4*>(Hs + h);
+                        const uint off = h * O_DIM;
+                        acc = fma(h4.x, w2Col[off], acc);
+                        acc = fma(h4.y, w2Col[off + O_DIM], acc);
+                        acc = fma(h4.z, w2Col[off + 2u * O_DIM], acc);
+                        acc = fma(h4.w, w2Col[off + 3u * O_DIM], acc);
+                    }
+                    float s = simd_sum(acc);
+                    if (simd_lane == 0u) {
+                        Y[o] = s\(b2Add);
+                    }
+                }
+            }
+            """
+            let tuning = TuningConfig(
+                tileM: 1,
+                tileN: O,
+                tileK: nil,
+                blockSize: 256,
+                useSharedMemory: false,
+                useSIMDGroups: true
+            )
+            return (source, "kernel_fused_ffn", tuning)
+        }
+
+        // Path 2: M >= 2, O <= 32 — Single-pass tiled Metal 4 MPP TF32 FFN.
+        // Tiles H in chunks of BH (64 if H%64==0 else 32), staging Hs[32][BH] (4-8 KB)
+        // in threadgroup memory and accumulating Y[32][O] directly in thread registers.
+        let exactFp32 = ProcessInfo.processInfo.environment["METALHLO_EXACT_FP32"] == "1"
+        if supportsMetalPerformancePrimitives() && !exactFp32 && M >= 2 && O <= 32 && K % 16 == 0 && H % 32 == 0 {
+            let bm = 32
+            let bh = (H % 64 == 0) ? 64 : 32
+            let tilek = (K % 32 == 0) ? 32 : 16
+            let nsg = 4
+            let blockSize = nsg * 32  // 128 threads
+            let totalOutPerTG = bm * O
+            let maxPerThread = (totalOutPerTG + blockSize - 1) / blockSize  // <= 8 since O <= 32
+
+            let source = """
+            #include <metal_stdlib>
+            #include <metal_tensor>
+            #include <metal_cooperative_tensor>
+            #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+            using namespace metal;
+            using namespace mpp::tensor_ops;
+
+            // Single-pass tiled MPP TF32 FFN: Y[M, O] = act(X[M, K] @ W1[K, H] + b1) @ W2[H, O] + b2
+            // BM=\(bm), BH=\(bh), TILEK=\(tilek), O=\(O), NSG=\(nsg)
+            kernel void kernel_fused_ffn(
+                device float* X_ptr [[buffer(0)]],
+                device float* W1_ptr [[buffer(1)]],
+                device const float* W2 [[buffer(2)]],
+            \(biasParams)    device float* Y [[buffer(\(outIdx))]],
+                uint3 tgid [[threadgroup_position_in_grid]],
+                uint tid [[thread_index_in_threadgroup]])
+            {
+                constexpr uint M_DIM = \(M);
+                constexpr uint K_DIM = \(K);
+                constexpr uint H_DIM = \(H);
+                constexpr uint O_DIM = \(O);
+                constexpr uint BM = \(bm);
+                constexpr uint BH = \(bh);
+                constexpr uint TILEK = \(tilek);
+                constexpr uint TOTAL_OUT = BM * O_DIM;
+
+                const uint mBase = tgid.y * BM;
+                threadgroup float Hs[BM * BH];
+
+                tensor<device float, dextents<int32_t, 2>, tensor_inline> X(
+                    X_ptr, dextents<int32_t, 2>{int32_t(K_DIM), int32_t(M_DIM)});
+                tensor<device float, dextents<int32_t, 2>, tensor_inline> W1(
+                    W1_ptr, dextents<int32_t, 2>{int32_t(H_DIM), int32_t(K_DIM)});
+
+                constexpr auto desc = matmul2d_descriptor(
+                    BM, BH, TILEK,
+                    false, false,
+                    true,
+                    matmul2d_descriptor::mode::multiply_accumulate);
+                matmul2d<desc, execution_simdgroups<\(nsg)>> op;
+
+                float yAcc[\(maxPerThread)];
+                #pragma unroll
+                for (uint slot = 0u; slot < \(maxPerThread)u; ++slot) {
+                    yAcc[slot] = 0.0f;
+                }
+
+                for (uint hBase = 0u; hBase < H_DIM; hBase += BH) {
+                    auto sX = X.slice(0, mBase);
+                    auto sW1 = W1.slice(hBase, 0);
+                    auto cT = op.get_destination_cooperative_tensor<decltype(sX), decltype(sW1), float>();
+                    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                        cT[i] = 0.0f;
+                    }
+                    for (uint k = 0u; k + TILEK <= K_DIM; k += TILEK) {
+                        auto tX = X.slice(k, mBase);
+                        auto tW1 = W1.slice(hBase, k);
+                        op.run(tX, tW1, cT);
+                    }
+                    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                        if (cT.is_valid_element(i)) {
+                            auto coord = cT.get_multidimensional_index(i);
+                            uint col = uint(coord[0]);
+                            uint row = uint(coord[1]);
+                            if (row < BM && col < BH) {
+                                float x = cT[i]\(b1TileAdd);
+                                Hs[row * BH + col] = \(actExpr);
+                            }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    // Accumulate Hs[BM, BH] @ W2[hBase..+BH, 0..O_DIM] into yAcc registers
+                    #pragma unroll
+                    for (uint slot = 0u; slot < \(maxPerThread)u; ++slot) {
+                        const uint idx = tid + slot * \(blockSize)u;
+                        if (idx < TOTAL_OUT) {
+                            const uint r = idx / O_DIM;
+                            const uint c = idx - r * O_DIM;
+                            if (mBase + r < M_DIM) {
+                                float sum = yAcc[slot];
+                                threadgroup const float* hRow = Hs + r * BH;
+                                device const float* w2Col = W2 + size_t(hBase) * O_DIM + c;
+                                for (uint hh = 0u; hh < BH; hh += 4u) {
+                                    float4 h4 = *reinterpret_cast<threadgroup const float4*>(hRow + hh);
+                                    const uint off = hh * O_DIM;
+                                    sum = fma(h4.x, w2Col[off], sum);
+                                    sum = fma(h4.y, w2Col[off + O_DIM], sum);
+                                    sum = fma(h4.z, w2Col[off + 2u * O_DIM], sum);
+                                    sum = fma(h4.w, w2Col[off + 3u * O_DIM], sum);
+                                }
+                                yAcc[slot] = sum;
+                            }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                // Store Y[mBase..+BM, 0..O_DIM] + b2
+                #pragma unroll
+                for (uint slot = 0u; slot < \(maxPerThread)u; ++slot) {
+                    const uint idx = tid + slot * \(blockSize)u;
+                    if (idx < TOTAL_OUT) {
+                        const uint r = idx / O_DIM;
+                        const uint c = idx - r * O_DIM;
+                        if (mBase + r < M_DIM) {
+                            Y[size_t(mBase + r) * O_DIM + c] = yAcc[slot]\(b2ColAdd);
+                        }
+                    }
+                }
+            }
+            """
+            let tuning = TuningConfig(
+                tileM: bm,
+                tileN: O,
+                tileK: nil,
+                blockSize: blockSize,
+                useSharedMemory: false,
+                useSIMDGroups: true
+            )
+            return (source, "kernel_fused_ffn", tuning)
+        }
+
+        // Exact scalar fallback (e.g. exactFp32 or pre-macOS-26): 1 threadgroup per row,
+        // 128 threads cooperatively compute H in chunks of 32 and accumulate Y[row, 0..O].
+        let source = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        kernel void kernel_fused_ffn(
+            device const float* X [[buffer(0)]],
+            device const float* W1 [[buffer(1)]],
+            device const float* W2 [[buffer(2)]],
+        \(biasParams)    device float* Y [[buffer(\(outIdx))]],
+            uint3 tgid [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]])
+        {
+            constexpr uint M_DIM = \(M);
+            constexpr uint K_DIM = \(K);
+            constexpr uint H_DIM = \(H);
+            constexpr uint O_DIM = \(O);
+            const uint row = tgid.y;
+            if (row >= M_DIM) return;
+
+            threadgroup float Hs[32];
+            float yVal = 0.0f;
+            for (uint hBase = 0u; hBase < H_DIM; hBase += 32u) {
+                if (tid < 32u && hBase + tid < H_DIM) {
+                    const uint h = hBase + tid;
+                    float sum = 0.0f;
+                    for (uint k = 0u; k < K_DIM; ++k) {
+                        sum = fma(X[size_t(row) * K_DIM + k], W1[size_t(k) * H_DIM + h], sum);
+                    }
+                    float x = sum\(b1Add);
+                    Hs[tid] = \(actExpr);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid < O_DIM) {
+                    const uint c = tid;
+                    const uint limit = min(32u, H_DIM - hBase);
+                    for (uint hh = 0u; hh < limit; ++hh) {
+                        yVal = fma(Hs[hh], W2[size_t(hBase + hh) * O_DIM + c], yVal);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid < O_DIM) {
+                const uint c = tid;
+                Y[size_t(row) * O_DIM + c] = yVal\(b2ColAdd);
+            }
+        }
+        """
+        let tuning = TuningConfig(
+            tileM: 1,
+            tileN: O,
+            tileK: nil,
+            blockSize: 64,
+            useSharedMemory: false,
+            useSIMDGroups: true
         )
+        return (source, "kernel_fused_ffn", tuning)
     }
 
     /// Generates transformer block source.
@@ -8822,12 +9783,19 @@ public final class CodeGenerator: @unchecked Sendable {
 
         case .fusedAttention, .fusedMultiHeadAttention:
             if outputShape.count >= 3 {
-                let batch = outputShape[0]
-                let heads = outputShape.count > 3 ? outputShape[1] : 1
+                let batch = outputShape.count >= 4 ? outputShape[0] : 1
+                let heads = outputShape.count >= 4 ? outputShape[1] : outputShape[0]
                 let seqLen = outputShape[outputShape.count - 2]
+                if let tuning = tuning, tuning.useSIMDGroups, let bq = tuning.tileM {
+                    let qTiles = (seqLen + bq - 1) / bq
+                    return DispatchConfig(
+                        gridSize: MTLSize(width: max(qTiles, 1), height: max(heads, 1), depth: max(batch, 1)),
+                        threadgroupSize: MTLSize(width: tuning.blockSize ?? 128, height: 1, depth: 1)
+                    )
+                }
                 return DispatchConfig(
-                    gridSize: MTLSize(width: seqLen, height: heads, depth: batch),
-                    threadgroupSize: MTLSize(width: 1, height: 1, depth: 1)
+                    gridSize: MTLSize(width: max(seqLen, 1), height: max(heads, 1), depth: max(batch, 1)),
+                    threadgroupSize: MTLSize(width: tuning?.blockSize ?? 32, height: 1, depth: 1)
                 )
             }
 
@@ -8861,6 +9829,14 @@ public final class CodeGenerator: @unchecked Sendable {
             if outputShape.count >= 2 {
                 let M = outputShape[outputShape.count - 2]
                 let N = outputShape[outputShape.count - 1]
+                if let tuning = tuning, tuning.useGEMV {
+                    let nWrites = max(tuning.gemvNWrites, 1)
+                    let numTGs = (N + nWrites - 1) / nWrites
+                    return DispatchConfig(
+                        gridSize: MTLSize(width: max(numTGs, 1), height: 1, depth: 1),
+                        threadgroupSize: MTLSize(width: tuning.blockSize ?? 32, height: 1, depth: 1)
+                    )
+                }
                 if let tuning = tuning, tuning.useSIMDGroups {
                     if let tileM = tuning.tileM, let tileN = tuning.tileN {
                         let gridWidth = (N + tileN - 1) / tileN
@@ -8884,7 +9860,33 @@ public final class CodeGenerator: @unchecked Sendable {
             }
 
         case .fusedConvBiasAct:
-            // Same shape as the unfused conv kernel: 1 thread per output.
+            if let tuning = tuning, tuning.useSIMDGroups,
+               let tileM = tuning.tileM, let tileN = tuning.tileN,
+               outputShape.count == 4 {
+                let M = outputShape[0] * outputShape[1] * outputShape[2]
+                let N = outputShape[3]
+                let gridWidth = (N + tileN - 1) / tileN
+                let gridHeight = (M + tileM - 1) / tileM
+                let blockSize = tuning.blockSize ?? 128
+                return DispatchConfig(
+                    gridSize: MTLSize(width: max(gridWidth, 1), height: max(gridHeight, 1), depth: 1),
+                    threadgroupSize: MTLSize(width: blockSize, height: 1, depth: 1)
+                )
+            }
+            // Fallback generic conv kernel: 1 thread per output.
+            return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
+
+        case .fusedFFN:
+            if outputShape.count >= 2 {
+                let M = outputShape[outputShape.count - 2]
+                let tileM = tuning?.tileM ?? 1
+                let gridHeight = (M + tileM - 1) / tileM
+                let blockSize = tuning?.blockSize ?? 128
+                return DispatchConfig(
+                    gridSize: MTLSize(width: 1, height: max(gridHeight, 1), depth: 1),
+                    threadgroupSize: MTLSize(width: blockSize, height: 1, depth: 1)
+                )
+            }
             return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
 
         case .fusedElementwise:
@@ -8905,7 +9907,10 @@ public final class CodeGenerator: @unchecked Sendable {
             )
 
         case .fusedGELU, .fusedSiLU:
-            // GELU and SiLU kernels are NOT vectorized - they use tid directly
+            if let ept = tuning?.elementsPerThread, ept > 1 {
+                let groups = (totalElements + ept - 1) / ept
+                return DispatchConfig.dispatch1D(elements: groups, threadgroupSize: 256)
+            }
             return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
 
         case .fusedSoftmax(let axis):

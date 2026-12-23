@@ -685,17 +685,33 @@ public final class CopyEliminationPass: OptimizationPass, @unchecked Sendable {
         var eliminatedCount = 0
 
         var indicesToRemove: Set<Int> = []
+        var aliasMap: [TensorID: TensorID] = [:]
 
-        for (index, op) in operations.enumerated() {
+        func resolveAlias(_ id: TensorID) -> TensorID {
+            var cur = id
+            var hops = 0
+            while let next = aliasMap[cur], hops < 64 {
+                cur = next
+                hops += 1
+            }
+            return cur
+        }
+
+        for index in 0..<operations.count {
+            let op = operations[index]
             // Look for operations that are effectively copies
             // Note: StableHLO doesn't have an explicit copy op, so we detect implicit copies
+            let src = op.operands.first.map { resolveAlias($0) }
             let isCopy = (op.kind == .reshape && op.operands.count == 1 &&
-                         analysis.shapes[op.operands[0]] == op.resultType.shape) ||
+                         src != nil && analysis.shapes[src!] == op.resultType.shape) ||
                         (op.kind == .bitcastConvert && op.operands.count == 1 &&
-                         analysis.elementTypes[op.operands[0]] == op.resultType.elementType)
+                         src != nil &&
+                         analysis.elementTypes[src!] == op.resultType.elementType &&
+                         analysis.shapes[src!] == op.resultType.shape)
 
-            if isCopy {
-                operations = replaceUses(of: op.result, with: op.operands[0], in: operations, startingFrom: index + 1)
+            if isCopy, let replacement = src {
+                aliasMap[op.result] = replacement
+                operations = replaceUses(of: op.result, with: replacement, in: operations, startingFrom: index + 1)
                 indicesToRemove.insert(index)
                 changed = true
                 eliminatedCount += 1
@@ -709,17 +725,8 @@ public final class CopyEliminationPass: OptimizationPass, @unchecked Sendable {
             }
         }
 
-        // Update return values
-        var returnValues = function.returnValues
-        for (index, op) in function.operations.enumerated() {
-            if indicesToRemove.contains(index) {
-                for (i, retVal) in returnValues.enumerated() {
-                    if retVal == op.result {
-                        returnValues[i] = op.operands[0]
-                    }
-                }
-            }
-        }
+        // Update return values transitively through alias chains
+        let returnValues = function.returnValues.map { resolveAlias($0) }
 
         let newFunction = HLOFunction(
             name: function.name,
