@@ -23,6 +23,7 @@ final class PJRTBufferImpl: @unchecked Sendable {
 
     private let lock = NSLock()
     private var deleted = false
+    private var trackedBytes: Int = 0
 
     init(buffer: Buffer, device: PJRTDeviceImpl, memory: PJRTMemoryImpl, event: PJRTEventImpl? = nil) {
         self.buffer = buffer
@@ -37,9 +38,16 @@ final class PJRTBufferImpl: @unchecked Sendable {
         for (i, dim) in shape.enumerated() {
             dimsBuffer[i] = Int64(dim)
         }
+        let bytes = buffer.byteCount
+        self.trackedBytes = bytes
+        device.client?.recordBufferAllocated(bytes)
     }
 
     deinit {
+        if trackedBytes > 0 {
+            device.client?.recordBufferReleased(trackedBytes)
+            trackedBytes = 0
+        }
         dimsBuffer.deallocate()
     }
 
@@ -51,8 +59,18 @@ final class PJRTBufferImpl: @unchecked Sendable {
 
     func markDeleted() {
         lock.lock()
-        deleted = true
+        let bytesToRelease: Int
+        if !deleted {
+            deleted = true
+            bytesToRelease = trackedBytes
+            trackedBytes = 0
+        } else {
+            bytesToRelease = 0
+        }
         lock.unlock()
+        if bytesToRelease > 0 {
+            device.client?.recordBufferReleased(bytesToRelease)
+        }
     }
 
     static func mapElementType(_ et: MetalHLO.ElementType) -> PJRT_Buffer_Type {
@@ -129,8 +147,12 @@ func pjrt_client_buffer_from_host_buffer(
     }
 
     do {
-        let rawData = Data(bytes: data, count: byteCount)
-        let buffer = try impl.client.createBuffer(bytes: rawData, shape: shape, elementType: elementType)
+        let buffer = try impl.client.createBuffer(
+            rawPointer: data,
+            byteCount: byteCount,
+            shape: shape,
+            elementType: elementType
+        )
 
         // Create done-with-host-buffer event (immediate — we copied the data)
         let doneEvent = PJRTEventImpl()
@@ -309,13 +331,9 @@ func pjrt_buffer_to_host_buffer(
         return nil
     }
 
-    // Copy data to host
+    // Copy data directly to host without allocating an intermediate Data buffer
     do {
-        let data = try buf.buffer.toData()
-        let copySize = min(data.count, buf.buffer.byteCount)
-        data.withUnsafeBytes { src in
-            dst.copyMemory(from: src.baseAddress!, byteCount: copySize)
-        }
+        let copySize = try buf.buffer.copyBytes(to: dst, maxByteCount: buf.buffer.byteCount)
         args.pointee.dst_size = copySize
 
         let event = PJRTEventImpl()

@@ -58,6 +58,17 @@ public final class Executable: @unchecked Sendable {
     private let integratedOutputSpecs: [TensorSpec?]
     private let integratedBufferCache: MetalBufferCache?
 
+    /// Peak intermediate workspace bytes planned for this executable (unified
+    /// buffer size on the integrated backend, 0 when not statically planned).
+    public var workspacePeakBytes: Int {
+        switch backend {
+        case .integrated(let compiled, _):
+            return compiled.memoryPlan.totalBytes
+        case .mpsGraph, .heterogeneous:
+            return 0
+        }
+    }
+
     /// The number of input arguments expected.
     public var inputCount: Int {
         switch backend {

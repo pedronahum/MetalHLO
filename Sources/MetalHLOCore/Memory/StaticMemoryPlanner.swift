@@ -224,15 +224,12 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
         // therefore outlive the view's readers (see tryGenerateReshapeView).
         let viewSafeLifetimes = extendViewSourceLiveness(function, orderedLifetimes)
 
-        // 3. Build interference graph
-        let interference = buildInterferenceGraph(viewSafeLifetimes)
-
-        // 3b. Identify direct outputs (computed return-value tensors that
+        // 3. Identify direct outputs (computed return-value tensors that
         // can be written directly into caller-owned MTLBuffers without
         // passing through the unified buffer and host memcpy).
-        // Excludes: inputs, constants, reshapes (folded into zero-copy views
-        // of their source tensor), zero-size tensors, and f32 add-scatter
-        // outputs (which need pre-zeroed slots).
+        // Excludes: inputs, constants, reshapes, optimization_barriers (folded
+        // into zero-copy views of their source tensor), zero-size tensors, and
+        // f32 add-scatter outputs (which need pre-zeroed slots).
         var directOutputs: Set<TensorID> = []
         if config.excludeDirectOutputs {
             let returnSet = Set(function.returnValues)
@@ -240,29 +237,41 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
                 guard returnSet.contains(op.result),
                       op.kind != .constant,
                       op.kind != .reshape,
+                      op.kind != .optimizationBarrier,
                       op.resultType.byteCount > 0,
                       !Self.needsZeroedSlot(op) else { continue }
                 directOutputs.insert(op.result)
             }
         }
 
-        // 4. Filter out inputs, constants, and direct outputs - they come from external buffers, not the unified buffer
+        // 3b. Identify zero-copy optimization_barrier results (every barrier
+        // whose pass-through source is not a constant aliases its source at
+        // runtime and needs 0 bytes of unified slab space).
+        var constantIDs: Set<TensorID> = []
+        for op in function.operations where op.kind == .constant {
+            constantIDs.insert(op.result)
+        }
+        var zeroCopyBarriers: Set<TensorID> = []
+        for op in function.operations where op.kind == .optimizationBarrier {
+            let passIdx = op.attributes.axis ?? 0
+            if passIdx >= 0 && passIdx < op.operands.count,
+               !constantIDs.contains(op.operands[passIdx]) {
+                zeroCopyBarriers.insert(op.result)
+            }
+        }
+
+        // 4. Filter out inputs, constants, zero-copy barriers, and direct outputs
         let intermediateLifetimes = viewSafeLifetimes.filter {
-            !$0.value.isInput && !$0.value.isConstant && !directOutputs.contains($0.key)
+            !$0.value.isInput && !$0.value.isConstant
+                && !zeroCopyBarriers.contains($0.key)
+                && !directOutputs.contains($0.key)
         }
 
         // 5. Assign offsets.
         //
-        // The interference-graph-based offset assignment uses the lifetimes
-        // computed under the planner's execution order. Earlier that order
-        // was non-deterministic (Swift dictionary iteration in
-        // `optimizeExecutionOrder`), which produced inconsistent interference
-        // graphs and intermittently aliased tensors that still had readers in
-        // flight — the long-running symptom of "BERT works with NO_REUSE=1,
-        // breaks without". With deterministic ordering the interference graph
-        // is consistent run-to-run, so reuse is back on by default.
-        // METALHLO_NO_REUSE=1 still forces the flat-offset path for
-        // bisection.
+        // Offset assignment uses the lifetimes computed under the planner's
+        // deterministic execution order. METALHLO_NO_REUSE=1 still forces
+        // the flat-offset path for bisection.
         if ProcessInfo.processInfo.environment["METALHLO_DEBUG_LIFETIMES"] != nil {
             for (id, lt) in intermediateLifetimes.sorted(by: { $0.key < $1.key }) {
                 FileHandle.standardError.write(
@@ -288,7 +297,7 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
             totalSize = next
             peakMemory = next
         } else {
-            (offsets, totalSize, peakMemory) = assignOffsets(intermediateLifetimes, interference: interference)
+            (offsets, totalSize, peakMemory) = assignOffsets(intermediateLifetimes)
         }
 
         if ProcessInfo.processInfo.environment["METALHLO_DEBUG_LIFETIMES"] != nil {
@@ -298,7 +307,7 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
             }
         }
         // 5. Identify sharing groups
-        let groups = findSharingGroups(offsets, interference: interference, lifetimes: viewSafeLifetimes)
+        let groups = findSharingGroups(offsets, lifetimes: viewSafeLifetimes)
 
         // 6. Record only the unified-buffer slots that genuinely require
         // zero-initialization before execution (f32 atomic add-scatter).
@@ -322,13 +331,26 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
 
     // MARK: - Lifetime Analysis
 
-    /// Computes tensor lifetimes for a function.
+    /// Computes tensor lifetimes for a function in O(N) time.
     private func computeLifetimes(_ function: HLOFunction) -> [TensorID: ScheduledTensorLifetime] {
+        let opCount = function.operations.count
+        let returnSet = Set(function.returnValues)
+
+        // Single pass to record each tensor's last operand use.
+        var lastUseByTensor: [TensorID: Int] = [:]
+        lastUseByTensor.reserveCapacity(function.inputs.count + opCount)
+        for (index, op) in function.operations.enumerated() {
+            for operand in op.operands {
+                lastUseByTensor[operand] = index
+            }
+        }
+
         var lifetimes: [TensorID: ScheduledTensorLifetime] = [:]
+        lifetimes.reserveCapacity(function.inputs.count + opCount)
 
         // Inputs are live from -1 (before all ops) to their last use
         for input in function.inputs {
-            let lastUse = findLastUse(input.name, in: function)
+            let lastUse = returnSet.contains(input.name) ? opCount : (lastUseByTensor[input.name] ?? 0)
             let byteSize = input.type.byteCount
             lifetimes[input.name] = ScheduledTensorLifetime(
                 createdAt: -1,
@@ -340,14 +362,14 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
 
         // Track operation results
         for (index, op) in function.operations.enumerated() {
-            let lastUse = findLastUse(op.result, in: function, startingFrom: index)
-            let isOutput = function.returnValues.contains(op.result)
+            let isOutput = returnSet.contains(op.result)
+            let lastUse = isOutput ? opCount : max(index, lastUseByTensor[op.result] ?? index)
             let byteSize = op.resultType.byteCount
             let isConstant = op.kind == .constant
 
             lifetimes[op.result] = ScheduledTensorLifetime(
                 createdAt: Self.needsZeroedSlot(op) ? -1 : index,
-                lastUsedAt: isOutput ? function.operations.count : lastUse,
+                lastUsedAt: lastUse,
                 byteSize: byteSize,
                 isOutput: isOutput,
                 isConstant: isConstant
@@ -377,7 +399,7 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
     /// the source "die" at the reshape op — would reuse its slot for a later
     /// tensor and silently corrupt the view (the documented prior regression:
     /// loss 4.567 → 4.239). Extending the source's lifetime makes the
-    /// interference graph keep the slot reserved.
+    /// interference check keep the slot reserved.
     ///
     /// Reshapes are processed by result-creation time, latest first, so the
     /// extension propagates through chains (reshape-of-reshape): a later view's
@@ -390,16 +412,22 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
         _ function: HLOFunction,
         _ lifetimes: [TensorID: ScheduledTensorLifetime]
     ) -> [TensorID: ScheduledTensorLifetime] {
-        var reshapes: [(source: TensorID, result: TensorID)] = []
-        for op in function.operations where op.kind == .reshape {
-            guard let source = op.operands.first else { continue }
-            reshapes.append((source: source, result: op.result))
+        var views: [(source: TensorID, result: TensorID)] = []
+        for op in function.operations {
+            if op.kind == .reshape {
+                guard let source = op.operands.first else { continue }
+                views.append((source: source, result: op.result))
+            } else if op.kind == .optimizationBarrier {
+                let passIdx = op.attributes.axis ?? 0
+                guard passIdx >= 0 && passIdx < op.operands.count else { continue }
+                views.append((source: op.operands[passIdx], result: op.result))
+            }
         }
-        guard !reshapes.isEmpty else { return lifetimes }
+        guard !views.isEmpty else { return lifetimes }
 
         var out = lifetimes
-        reshapes.sort { (out[$0.result]?.createdAt ?? 0) > (out[$1.result]?.createdAt ?? 0) }
-        for (source, result) in reshapes {
+        views.sort { (out[$0.result]?.createdAt ?? 0) > (out[$1.result]?.createdAt ?? 0) }
+        for (source, result) in views {
             guard let src = out[source], let res = out[result] else { continue }
             guard res.lastUsedAt > src.lastUsedAt else { continue }
             out[source] = ScheduledTensorLifetime(
@@ -414,19 +442,42 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
         return out
     }
 
-    /// Computes lifetimes with a specific execution order.
+    /// Computes lifetimes with a specific execution order in O(N) time.
     private func computeLifetimesWithOrder(_ function: HLOFunction, order: [OperationID]) -> [TensorID: ScheduledTensorLifetime] {
-        var lifetimes: [TensorID: ScheduledTensorLifetime] = [:]
+        let opCount = function.operations.count
+        let returnSet = Set(function.returnValues)
 
-        // Build index mapping
-        var orderIndex: [OperationID: Int] = [:]
-        for (i, opID) in order.enumerated() {
+        // Build contiguous index mapping: originalIndex -> scheduledIndex
+        var orderIndex = Array(0..<opCount)
+        var maxScheduled = 0
+        for (i, opID) in order.enumerated() where opID >= 0 && opID < opCount {
             orderIndex[opID] = i
+            if i > maxScheduled { maxScheduled = i }
         }
+        let returnInputLastUse = order.isEmpty ? opCount : maxScheduled
+
+        // Single pass to record each tensor's last use in scheduled order
+        var lastUseByTensor: [TensorID: Int] = [:]
+        lastUseByTensor.reserveCapacity(function.inputs.count + opCount)
+        for (originalIndex, op) in function.operations.enumerated() {
+            let scheduledIndex = orderIndex[originalIndex]
+            for operand in op.operands {
+                if let prev = lastUseByTensor[operand] {
+                    if scheduledIndex > prev {
+                        lastUseByTensor[operand] = scheduledIndex
+                    }
+                } else {
+                    lastUseByTensor[operand] = scheduledIndex
+                }
+            }
+        }
+
+        var lifetimes: [TensorID: ScheduledTensorLifetime] = [:]
+        lifetimes.reserveCapacity(function.inputs.count + opCount)
 
         // Inputs
         for input in function.inputs {
-            let lastUse = findLastUseInOrder(input.name, in: function, orderIndex: orderIndex)
+            let lastUse = returnSet.contains(input.name) ? returnInputLastUse : (lastUseByTensor[input.name] ?? 0)
             lifetimes[input.name] = ScheduledTensorLifetime(
                 createdAt: -1,
                 lastUsedAt: lastUse,
@@ -437,14 +488,14 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
 
         // Operations
         for (originalIndex, op) in function.operations.enumerated() {
-            let scheduledIndex = orderIndex[originalIndex] ?? originalIndex
-            let lastUse = findLastUseInOrder(op.result, in: function, orderIndex: orderIndex, startingFrom: scheduledIndex)
-            let isOutput = function.returnValues.contains(op.result)
+            let scheduledIndex = orderIndex[originalIndex]
+            let isOutput = returnSet.contains(op.result)
+            let lastUse = isOutput ? order.count : max(scheduledIndex, lastUseByTensor[op.result] ?? scheduledIndex)
             let isConstant = op.kind == .constant
 
             lifetimes[op.result] = ScheduledTensorLifetime(
                 createdAt: Self.needsZeroedSlot(op) ? -1 : scheduledIndex,
-                lastUsedAt: isOutput ? order.count : lastUse,
+                lastUsedAt: lastUse,
                 byteSize: op.resultType.byteCount,
                 isOutput: isOutput,
                 isConstant: isConstant
@@ -454,166 +505,162 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
         return lifetimes
     }
 
-    /// Finds the last use of a tensor.
-    private func findLastUse(_ tensorID: TensorID, in function: HLOFunction, startingFrom: Int = 0) -> Int {
-        var lastUse = startingFrom
-
-        for (index, op) in function.operations.enumerated() where index >= startingFrom {
-            if op.operands.contains(tensorID) {
-                lastUse = max(lastUse, index)
-            }
-        }
-
-        // Check return values
-        if function.returnValues.contains(tensorID) {
-            lastUse = function.operations.count
-        }
-
-        return lastUse
-    }
-
-    /// Finds the last use with a custom execution order.
-    private func findLastUseInOrder(_ tensorID: TensorID, in function: HLOFunction, orderIndex: [OperationID: Int], startingFrom: Int = 0) -> Int {
-        var lastUse = startingFrom
-
-        for (originalIndex, op) in function.operations.enumerated() {
-            if op.operands.contains(tensorID) {
-                let scheduledIndex = orderIndex[originalIndex] ?? originalIndex
-                if scheduledIndex >= startingFrom {
-                    lastUse = max(lastUse, scheduledIndex)
-                }
-            }
-        }
-
-        if function.returnValues.contains(tensorID) {
-            lastUse = orderIndex.values.max() ?? function.operations.count
-        }
-
-        return lastUse
-    }
-
     // MARK: - Execution Order Optimization
 
-    /// Optimizes execution order to minimize peak memory.
-    private func optimizeExecutionOrder(_ function: HLOFunction, lifetimes: [TensorID: ScheduledTensorLifetime]) -> [OperationID] {
-        // Build dependency graph
-        var dependencies: [OperationID: Set<OperationID>] = [:]
-        var produced: [TensorID: OperationID] = [:]
+    /// Deterministic binary min-heap ordered by `(delta, opID)`.
+    private struct ReadyOpHeap {
+        private var items: [(delta: Int, opID: OperationID)] = []
 
-        // Map tensors to their producing operations
-        for (index, op) in function.operations.enumerated() {
-            produced[op.result] = index
-            dependencies[index] = []
+        var isEmpty: Bool { items.isEmpty }
+
+        mutating func reserveCapacity(_ n: Int) {
+            items.reserveCapacity(n)
         }
 
-        // Build dependency edges
-        for (index, op) in function.operations.enumerated() {
-            for operand in op.operands {
-                if let producer = produced[operand] {
-                    dependencies[index]?.insert(producer)
+        @inline(__always)
+        private func less(_ a: (delta: Int, opID: OperationID), _ b: (delta: Int, opID: OperationID)) -> Bool {
+            if a.delta != b.delta { return a.delta < b.delta }
+            return a.opID < b.opID
+        }
+
+        mutating func push(_ item: (delta: Int, opID: OperationID)) {
+            var i = items.count
+            items.append(item)
+            while i > 0 {
+                let parent = (i - 1) >> 1
+                if less(items[i], items[parent]) {
+                    items.swapAt(i, parent)
+                    i = parent
+                } else {
+                    break
                 }
             }
         }
 
-        // Greedy scheduling: pick operation that minimizes memory delta
-        var scheduled: [OperationID] = []
-        var completed: Set<OperationID> = []
-        var available: Set<TensorID> = Set(function.inputs.map { $0.name })
-
-        while scheduled.count < function.operations.count {
-            // Find ready operations.
-            //
-            // Iterate over a sorted opID range rather than the `dependencies`
-            // dictionary — Swift dictionary iteration order is non-deterministic
-            // across runs (hash seed randomization), and when multiple ready ops
-            // tie on `bestDelta` below, the picker keeps the first one seen.
-            // Without sorted iteration, that "first one" varied run-to-run,
-            // producing different execution orders and (under some memory
-            // layouts) different numerical results. Sorted iteration makes the
-            // tie-break deterministic.
-            var ready: [OperationID] = []
-            for opID in 0..<function.operations.count {
-                if completed.contains(opID) { continue }
-                if dependencies[opID]?.isSubset(of: completed) ?? true {
-                    ready.append(opID)
-                }
-            }
-
-            if ready.isEmpty { break }
-
-            // Pick operation with best memory delta
-            var bestOp = ready[0]
-            var bestDelta = Int.max
-
-            for opID in ready {
-                let op = function.operations[opID]
-                let allocate = op.resultType.byteCount
-
-                // Memory freed = operands whose last use is this operation
-                var freed = 0
-                for operand in op.operands {
-                    if let lifetime = lifetimes[operand],
-                       lifetime.lastUsedAt == opID,
-                       !lifetime.isOutput {
-                        freed += lifetime.byteSize
+        mutating func popMin() -> OperationID {
+            let top = items[0].opID
+            let last = items.removeLast()
+            if !items.isEmpty {
+                items[0] = last
+                var i = 0
+                let count = items.count
+                while true {
+                    let left = (i << 1) + 1
+                    let right = left + 1
+                    var smallest = i
+                    if left < count && less(items[left], items[smallest]) {
+                        smallest = left
+                    }
+                    if right < count && less(items[right], items[smallest]) {
+                        smallest = right
+                    }
+                    if smallest != i {
+                        items.swapAt(i, smallest)
+                        i = smallest
+                    } else {
+                        break
                     }
                 }
+            }
+            return top
+        }
+    }
 
-                let delta = allocate - freed
-                if delta < bestDelta {
-                    bestDelta = delta
-                    bestOp = opID
+    /// Optimizes execution order to minimize peak memory in O(N log N) time.
+    /// Preserves exact deterministic tie-breaking by lowest `opID`.
+    private func optimizeExecutionOrder(_ function: HLOFunction, lifetimes: [TensorID: ScheduledTensorLifetime]) -> [OperationID] {
+        let opCount = function.operations.count
+        guard opCount > 0 else { return [] }
+
+        // Map tensors to their producing operations
+        var produced: [TensorID: OperationID] = [:]
+        produced.reserveCapacity(opCount)
+        for (index, op) in function.operations.enumerated() {
+            produced[op.result] = index
+        }
+
+        // Build Kahn's algorithm in-degree counts, consumer lists, and precomputed memory deltas
+        var inDegree = [Int](repeating: 0, count: opCount)
+        var consumers = [[OperationID]](repeating: [], count: opCount)
+        var opDelta = [Int](repeating: 0, count: opCount)
+
+        for (index, op) in function.operations.enumerated() {
+            let allocate = (op.kind == .optimizationBarrier) ? 0 : op.resultType.byteCount
+            var freed = 0
+            // Small inline deduplication of producer IDs for this op
+            var seenProducers: [OperationID] = []
+            seenProducers.reserveCapacity(op.operands.count)
+
+            for operand in op.operands {
+                if let producer = produced[operand], producer != index {
+                    if !seenProducers.contains(producer) {
+                        seenProducers.append(producer)
+                        inDegree[index] += 1
+                        consumers[producer].append(index)
+                    }
+                }
+                if let lifetime = lifetimes[operand],
+                   lifetime.lastUsedAt == index,
+                   !lifetime.isOutput {
+                    freed += lifetime.byteSize
                 }
             }
+            opDelta[index] = allocate - freed
+        }
 
-            // Schedule the best operation
+        var ready = ReadyOpHeap()
+        ready.reserveCapacity(opCount)
+        for opID in 0..<opCount where inDegree[opID] == 0 {
+            ready.push((delta: opDelta[opID], opID: opID))
+        }
+
+        var scheduled: [OperationID] = []
+        scheduled.reserveCapacity(opCount)
+
+        while !ready.isEmpty {
+            let bestOp = ready.popMin()
             scheduled.append(bestOp)
-            completed.insert(bestOp)
-            available.insert(function.operations[bestOp].result)
+            for consumer in consumers[bestOp] {
+                inDegree[consumer] -= 1
+                if inDegree[consumer] == 0 {
+                    ready.push((delta: opDelta[consumer], opID: consumer))
+                }
+            }
         }
 
         return scheduled
     }
 
-    // MARK: - Interference Graph
-
-    /// Builds an interference graph for tensors.
-    private func buildInterferenceGraph(_ lifetimes: [TensorID: ScheduledTensorLifetime]) -> MemoryInterferenceGraph {
-        var graph = MemoryInterferenceGraph()
-        let tensorIDs = Array(lifetimes.keys)
-
-        for i in 0..<tensorIDs.count {
-            for j in (i + 1)..<tensorIDs.count {
-                let a = tensorIDs[i]
-                let b = tensorIDs[j]
-
-                guard let lifetimeA = lifetimes[a],
-                      let lifetimeB = lifetimes[b] else { continue }
-
-                // Check if lifetimes overlap
-                if lifetimesOverlap(lifetimeA, lifetimeB) {
-                    graph.addEdge(a, b)
-                }
-            }
-        }
-
-        return graph
-    }
+    // MARK: - Interference Helpers
 
     /// Checks if two lifetimes overlap.
+    @inline(__always)
     private func lifetimesOverlap(_ a: ScheduledTensorLifetime, _ b: ScheduledTensorLifetime) -> Bool {
         return a.createdAt <= b.lastUsedAt && b.createdAt <= a.lastUsedAt
     }
 
     // MARK: - Offset Assignment
 
-    /// Assigns memory offsets using best-fit decreasing bin packing.
+    private struct AllocatedRegion {
+        let start: Int
+        let end: Int
+        let createdAt: Int
+        let lastUsedAt: Int
+    }
+
+    /// Assigns memory offsets using exact minimum-offset first-fit decreasing bin packing.
+    ///
+    /// Maintains `allocatedRegions` sorted by `start` and scans interfering regions
+    /// directly via integer lifetime checks, breaking early once `candidate + size <= region.start`.
     private func assignOffsets(
-        _ lifetimes: [TensorID: ScheduledTensorLifetime],
-        interference: MemoryInterferenceGraph
+        _ lifetimes: [TensorID: ScheduledTensorLifetime]
     ) -> (offsets: [TensorID: Int], totalSize: Int, peakMemory: Int) {
         var offsets: [TensorID: Int] = [:]
-        var allocatedRegions: [(start: Int, end: Int, tensor: TensorID)] = []
+        offsets.reserveCapacity(lifetimes.count)
+        var allocatedRegions: [AllocatedRegion] = []
+        allocatedRegions.reserveCapacity(lifetimes.count)
+
+        let alignment = config.bufferAlignment
 
         // Sort tensors by size (largest first) for better packing.
         // Use tensor ID as tiebreaker for deterministic ordering.
@@ -624,53 +671,57 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
             return $0.key < $1.key
         }
 
+        var totalSize = 0
+
         for (tensorID, lifetime) in sortedTensors {
             let size = lifetime.byteSize
-            let alignment = config.bufferAlignment
+            let createdAt = lifetime.createdAt
+            let lastUsedAt = lifetime.lastUsedAt
 
-            // Find best offset that doesn't conflict
-            var bestOffset: Int?
-            var bestWaste = Int.max
-
-            // Candidate offsets: 0 and end of each existing region
-            var candidateOffsets = [0]
-            for (_, end, _) in allocatedRegions {
-                candidateOffsets.append(align(end, to: alignment))
-            }
-
-            for offset in candidateOffsets {
-                let alignedOffset = align(offset, to: alignment)
-                let regionEnd = alignedOffset + size
-
-                // Check for conflicts
-                var hasConflict = false
-                for (start, end, existingTensor) in allocatedRegions {
-                    // Spatial overlap?
-                    if alignedOffset < end && regionEnd > start {
-                        // Temporal overlap (interference)?
-                        if interference.conflicts(tensorID, existingTensor) {
-                            hasConflict = true
-                            break
-                        }
-                    }
+            // Single sorted scan for the smallest aligned offset >= 0 that does
+            // not spatially overlap any temporally interfering region.
+            var candidate = 0
+            for region in allocatedRegions {
+                // Non-interfering tensors may share memory
+                if region.createdAt > lastUsedAt || createdAt > region.lastUsedAt {
+                    continue
                 }
-
-                if !hasConflict {
-                    let waste = alignedOffset - offset
-                    if waste < bestWaste || (waste == bestWaste && alignedOffset < (bestOffset ?? Int.max)) {
-                        bestWaste = waste
-                        bestOffset = alignedOffset
-                    }
+                // Regions are sorted by `start`: once `candidate + size <= region.start`,
+                // no subsequent region can overlap `[candidate, candidate + size)`.
+                if candidate + size <= region.start {
+                    break
+                }
+                if region.end > candidate {
+                    candidate = align(region.end, to: alignment)
                 }
             }
 
-            let finalOffset = bestOffset ?? align(allocatedRegions.last?.end ?? 0, to: alignment)
+            let finalOffset = candidate
+            let regionEnd = finalOffset + size
             offsets[tensorID] = finalOffset
-            allocatedRegions.append((finalOffset, finalOffset + size, tensorID))
-            allocatedRegions.sort { $0.start < $1.start }
-        }
+            if regionEnd > totalSize {
+                totalSize = regionEnd
+            }
 
-        let totalSize = allocatedRegions.map { $0.end }.max() ?? 0
+            // Binary-search insertion to keep `allocatedRegions` sorted by `start`.
+            let newRegion = AllocatedRegion(
+                start: finalOffset,
+                end: regionEnd,
+                createdAt: createdAt,
+                lastUsedAt: lastUsedAt
+            )
+            var lo = 0
+            var hi = allocatedRegions.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if allocatedRegions[mid].start <= finalOffset {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            allocatedRegions.insert(newRegion, at: lo)
+        }
 
         // Compute peak memory (maximum live memory at any point)
         let peakMemory = computePeakMemory(lifetimes)
@@ -678,23 +729,34 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
         return (offsets, totalSize, peakMemory)
     }
 
-    /// Computes the peak memory usage.
+    /// Computes the peak memory usage in O(N + maxOp) time using a difference array.
     private func computePeakMemory(_ lifetimes: [TensorID: ScheduledTensorLifetime]) -> Int {
         guard !lifetimes.isEmpty else { return 0 }
 
-        let maxOp = lifetimes.values.map { $0.lastUsedAt }.max() ?? 0
+        var minOp = 0
+        var maxOp = 0
+        for (_, lifetime) in lifetimes {
+            if lifetime.createdAt < minOp { minOp = lifetime.createdAt }
+            if lifetime.lastUsedAt > maxOp { maxOp = lifetime.lastUsedAt }
+        }
+        guard maxOp >= minOp else { return 0 }
 
-        var peak = 0
-        for opIndex in -1...maxOp {
-            var liveMemory = 0
-            for (_, lifetime) in lifetimes {
-                if lifetime.isLiveAt(opIndex) {
-                    liveMemory += lifetime.byteSize
-                }
-            }
-            peak = max(peak, liveMemory)
+        let span = maxOp - minOp + 2
+        var delta = [Int](repeating: 0, count: span)
+        for (_, lifetime) in lifetimes {
+            guard lifetime.byteSize > 0 && lifetime.createdAt <= lifetime.lastUsedAt else { continue }
+            delta[lifetime.createdAt - minOp] += lifetime.byteSize
+            delta[lifetime.lastUsedAt - minOp + 1] -= lifetime.byteSize
         }
 
+        var current = 0
+        var peak = 0
+        for d in delta {
+            current += d
+            if current > peak {
+                peak = current
+            }
+        }
         return peak
     }
 
@@ -703,7 +765,6 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
     /// Finds groups of tensors that share memory.
     private func findSharingGroups(
         _ offsets: [TensorID: Int],
-        interference: MemoryInterferenceGraph,
         lifetimes: [TensorID: ScheduledTensorLifetime]
     ) -> [[TensorID]] {
         // Group tensors by their offset
@@ -720,8 +781,9 @@ public final class StaticMemoryPlanner: @unchecked Sendable {
                 // Verify they don't interfere
                 var canShare = true
                 for i in 0..<tensors.count {
+                    guard let ltA = lifetimes[tensors[i]] else { continue }
                     for j in (i + 1)..<tensors.count {
-                        if interference.conflicts(tensors[i], tensors[j]) {
+                        if let ltB = lifetimes[tensors[j]], lifetimesOverlap(ltA, ltB) {
                             canShare = false
                             break
                         }

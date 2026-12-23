@@ -154,4 +154,9 @@ public final class Buffer: @unchecked Sendable {
     public func toData() throws -> Data {
         try storage.toData()
     }
+
+    /// Copies buffer contents directly into `dst` without allocating an intermediate `Data`.
+    public func copyBytes(to dst: UnsafeMutableRawPointer, maxByteCount: Int) throws -> Int {
+        try storage.copyBytes(to: dst, maxByteCount: maxByteCount)
+    }
 }

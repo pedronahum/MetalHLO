@@ -273,10 +273,15 @@ func pjrt_device_memory_stats(
         return makeError(PJRT_Error_Code_INVALID_ARGUMENT, "NULL args")
     }
     let device = fromOpaque(OpaquePointer(devicePtr), as: PJRTDeviceImpl.self)
-    let mtl = device.metalDevice
-
-    // Report recommended max working set size as total memory
-    let totalBytes = Int64(mtl.recommendedMaxWorkingSetSize)
-    args.pointee.bytes_in_use = 0 // Not easily tracked per-device in Metal
+    if let client = device.client {
+        let stats = client.memoryStats()
+        args.pointee.bytes_in_use = stats.bytesInUse
+        args.pointee.peak_bytes_in_use = stats.peakBytesInUse
+        args.pointee.peak_bytes_in_use_is_set = true
+    } else {
+        args.pointee.bytes_in_use = 0
+        args.pointee.peak_bytes_in_use = 0
+        args.pointee.peak_bytes_in_use_is_set = true
+    }
     return nil
 }

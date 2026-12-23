@@ -895,7 +895,11 @@ public final class MPSGraphCompiler {
             throw CompilationError.unsupportedOperation("tuple operations should be eliminated during parsing")
 
         case .optimizationBarrier:
-            throw CompilationError.unsupportedOperation("optimization_barrier should be eliminated during parsing")
+            let passIdx = op.attributes.axis ?? 0
+            guard passIdx >= 0 && passIdx < op.operands.count else {
+                throw CompilationError.wrongOperandCount(expected: passIdx + 1, got: op.operands.count)
+            }
+            return try getOperand(op.operands[passIdx])
 
         // Custom calls (fused operations from Magma)
         case .customCall:
@@ -2064,9 +2068,17 @@ public final class MPSGraphCompiler {
         let indicesRank = indicesShape.count
         let indexVectorDim = dimNumbers.indexVectorDim
 
-        // Handle index_vector_dim: MPS expects it at the last position
+        // Handle index_vector_dim: MPS expects it at the last position.
+        // In StableHLO, index_vector_dim == indicesRank means an implicit trailing
+        // size-1 index vector dimension (each element is a 1-D coordinate).
         let processedIndices: MPSGraphTensor
-        if indexVectorDim != indicesRank - 1 {
+        if indexVectorDim == indicesRank {
+            processedIndices = graph.expandDims(
+                startIndices,
+                axis: -1,
+                name: "\(op.result)_expand_ivd"
+            )
+        } else if indexVectorDim >= 0 && indexVectorDim < indicesRank - 1 {
             var perm = Array(0..<indicesRank)
             perm.remove(at: indexVectorDim)
             perm.append(indexVectorDim)
@@ -3216,25 +3228,63 @@ public final class MPSGraphCompiler {
             )
 
         case .hexBytes(let hexStr):
-            // Decode hex string to raw bytes: "0x6F12833A..." → [0x6F, 0x12, 0x83, 0x3A, ...]
-            let hex = hexStr.hasPrefix("0x") ? String(hexStr.dropFirst(2)) : hexStr
-            var bytes = [UInt8]()
-            bytes.reserveCapacity(hex.count / 2)
-            var index = hex.startIndex
-            while index < hex.endIndex {
-                let nextIndex = hex.index(index, offsetBy: 2, limitedBy: hex.endIndex) ?? hex.endIndex
-                if let byte = UInt8(hex[index..<nextIndex], radix: 16) {
-                    bytes.append(byte)
-                }
-                index = nextIndex
-            }
-            let data = Data(bytes)
-            return graph.constant(
-                data,
-                shape: op.resultType.mpsShape,
-                dataType: op.resultType.elementType.mpsDataType
-            )
+            return compileHexBytesConstant(hexStr: hexStr, resultType: op.resultType, name: op.result)
         }
+    }
+
+    /// Decodes a hex-bytes constant into an MPSGraphTensor.
+    ///
+    /// For `.int64` / `.uint64`, Apple's `MPSGraph.constant(_:shape:dataType:)`
+    /// internally narrows constant payloads through IEEE-754 `double`, corrupting
+    /// any integer with > 53 significant bits (e.g. SplitMix64 / n-gram hash
+    /// multipliers). Reconstructing each 64-bit element from exact 32-bit halves
+    /// `(cast(hi32, .int64) << 32) | cast(lo32, .int64)` preserves all 64 bits.
+    private func compileHexBytesConstant(
+        hexStr: String,
+        resultType: TensorType,
+        name: String
+    ) -> MPSGraphTensor {
+        let hex = hexStr.hasPrefix("0x") ? String(hexStr.dropFirst(2)) : hexStr
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(hex.count / 2)
+        var index = hex.startIndex
+        while index < hex.endIndex {
+            let nextIndex = hex.index(index, offsetBy: 2, limitedBy: hex.endIndex) ?? hex.endIndex
+            if let byte = UInt8(hex[index..<nextIndex], radix: 16) {
+                bytes.append(byte)
+            }
+            index = nextIndex
+        }
+        let targetShape = resultType.mpsShape
+        let rankedShape: [NSNumber] = targetShape.isEmpty ? [1] : targetShape
+        let mpsType = resultType.elementType.mpsDataType
+
+        if (resultType.elementType == .int64 || resultType.elementType == .uint64) && bytes.count >= 8 && bytes.count % 8 == 0 {
+            let count = bytes.count / 8
+            var hiArr = [Int32](repeating: 0, count: count)
+            var loArr = [UInt32](repeating: 0, count: count)
+            bytes.withUnsafeBytes { raw in
+                for i in 0..<count {
+                    let v = raw.loadUnaligned(fromByteOffset: i * 8, as: UInt64.self)
+                    hiArr[i] = Int32(bitPattern: UInt32(truncatingIfNeeded: v >> 32))
+                    loArr[i] = UInt32(truncatingIfNeeded: v & 0xFFFF_FFFF)
+                }
+            }
+            let hiData = hiArr.withUnsafeBufferPointer { Data(buffer: $0) }
+            let loData = loArr.withUnsafeBufferPointer { Data(buffer: $0) }
+            let hiT = graph.cast(graph.constant(hiData, shape: rankedShape, dataType: .int32), to: mpsType, name: nil)
+            let loT = graph.cast(graph.constant(loData, shape: rankedShape, dataType: .uInt32), to: mpsType, name: nil)
+            let sh32 = graph.constant(32.0, shape: [1], dataType: mpsType)
+            let combined = graph.bitwiseOR(graph.bitwiseLeftShift(hiT, sh32, name: nil), loT, name: targetShape.isEmpty ? nil : name)
+            return targetShape.isEmpty ? graph.reshape(combined, shape: [], name: name) : combined
+        }
+
+        let data = Data(bytes)
+        if targetShape.isEmpty {
+            let ranked = graph.constant(data, shape: [1], dataType: mpsType)
+            return graph.reshape(ranked, shape: [], name: name)
+        }
+        return graph.constant(data, shape: targetShape, dataType: mpsType)
     }
 
     private func compileRNG(_ op: HLOOperation) throws -> MPSGraphTensor {
@@ -4431,19 +4481,39 @@ public final class MPSGraphCompiler {
     // MARK: - Additional Math Operations
 
     private func compileExpm1(_ op: HLOOperation) throws -> MPSGraphTensor {
-        // expm1(x) = exp(x) - 1, numerically stable for small x
+        // Numerically stable expm1(x): 6-term Horner Taylor for |x| < 0.25, exp(x) - 1 otherwise.
         let input = try getOperand(op.operands[0])
-        let expX = graph.exponent(with: input, name: nil)
-        let one = graph.constant(1.0, dataType: expX.dataType)
-        return graph.subtraction(expX, one, name: op.result)
+        let dt = input.dataType
+        let x = dt == .float32 ? input : graph.cast(input, to: .float32, name: nil)
+        let expX = graph.exponent(with: x, name: nil)
+        let one = graph.constant(1.0, dataType: .float32)
+        let direct = graph.subtraction(expX, one, name: nil)
+        // Horner: x * (1 + x * (1/2 + x * (1/6 + x * (1/24 + x * (1/120 + x / 720)))))
+        var p = graph.constant(1.0 / 720.0, dataType: .float32)
+        for c in [1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0] {
+            p = graph.addition(graph.constant(c, dataType: .float32), graph.multiplication(x, p, name: nil), name: nil)
+        }
+        let taylor = graph.multiplication(x, p, name: nil)
+        let small = graph.lessThan(graph.absolute(with: x, name: nil), graph.constant(0.25, dataType: .float32), name: nil)
+        let res = graph.select(predicate: small, trueTensor: taylor, falseTensor: direct, name: dt == .float32 ? op.result : nil)
+        return dt == .float32 ? res : graph.cast(res, to: dt, name: op.result)
     }
 
     private func compileLog1p(_ op: HLOOperation) throws -> MPSGraphTensor {
-        // log1p(x) = log(1 + x), numerically stable for small x
+        // Numerically stable log1p(x): 8-term Horner Taylor for |x| < 0.15, log(1 + x) otherwise.
         let input = try getOperand(op.operands[0])
-        let one = graph.constant(1.0, dataType: input.dataType)
-        let onePlusX = graph.addition(one, input, name: nil)
-        return graph.logarithm(with: onePlusX, name: op.result)
+        let dt = input.dataType
+        let x = dt == .float32 ? input : graph.cast(input, to: .float32, name: nil)
+        let one = graph.constant(1.0, dataType: .float32)
+        let direct = graph.logarithm(with: graph.addition(one, x, name: nil), name: nil)
+        var p = graph.constant(-1.0 / 8.0, dataType: .float32)
+        for c in [1.0 / 7.0, -1.0 / 6.0, 1.0 / 5.0, -1.0 / 4.0, 1.0 / 3.0, -0.5, 1.0] {
+            p = graph.addition(graph.constant(c, dataType: .float32), graph.multiplication(x, p, name: nil), name: nil)
+        }
+        let taylor = graph.multiplication(x, p, name: nil)
+        let small = graph.lessThan(graph.absolute(with: x, name: nil), graph.constant(0.15, dataType: .float32), name: nil)
+        let res = graph.select(predicate: small, trueTensor: taylor, falseTensor: direct, name: dt == .float32 ? op.result : nil)
+        return dt == .float32 ? res : graph.cast(res, to: dt, name: op.result)
     }
 
     private func compileCbrt(_ op: HLOOperation) throws -> MPSGraphTensor {
@@ -4836,11 +4906,18 @@ public final class MPSGraphCompiler {
             dataType: .int32
         )
 
-        // Dynamic base: sum of start_i * stride_i
+        // Dynamic base: sum of clamped(start_i, 0, inputShape[i] - sliceSizes[i]) * stride_i
         let zeroScalar = graph.constant(0, dataType: .int32)
         var dynamicBase = zeroScalar
         for d in 0..<min(rank, startIndices.count) {
-            let startVal = graph.reshape(startIndices[d], shape: [1], name: "\(op.result)_sv_\(d)")
+            let maxStart = max(0, inputShape[d] - sliceSizes[d])
+            let clamped = graph.clamp(
+                startIndices[d],
+                min: zeroScalar,
+                max: graph.constant(Double(maxStart), dataType: .int32),
+                name: "\(op.result)_clamp_\(d)"
+            )
+            let startVal = graph.reshape(clamped, shape: [1], name: "\(op.result)_sv_\(d)")
             let strideTensor = graph.constant(Double(inputStrides[d]), dataType: .int32)
             let term = graph.multiplication(startVal, strideTensor, name: "\(op.result)_term_\(d)")
             dynamicBase = graph.addition(dynamicBase, term, name: "\(op.result)_base_\(d)")
@@ -5509,12 +5586,15 @@ public final class MPSGraphCompiler {
 
                 // Compile operations in then region
                 for operation in ifRegions.thenBranch.operations {
-                    let result = try? self.compileRegionOperation(
-                        operation,
-                        localValueMap: &localValueMap
-                    )
-                    if let result = result {
+                    self.regionValueTypes[operation.result] = operation.resultType
+                    do {
+                        let result = try self.compileRegionOperation(
+                            operation,
+                            localValueMap: &localValueMap
+                        )
                         localValueMap[operation.result] = result
+                    } catch {
+                        fputs("[if then] Failed to compile \(operation.kind.rawValue) \(operation.result): \(error)\n", stderr)
                     }
                 }
 
@@ -5544,12 +5624,15 @@ public final class MPSGraphCompiler {
 
                 // Compile operations in else region
                 for operation in elseBranch.operations {
-                    let result = try? self.compileRegionOperation(
-                        operation,
-                        localValueMap: &localValueMap
-                    )
-                    if let result = result {
+                    self.regionValueTypes[operation.result] = operation.resultType
+                    do {
+                        let result = try self.compileRegionOperation(
+                            operation,
+                            localValueMap: &localValueMap
+                        )
                         localValueMap[operation.result] = result
+                    } catch {
+                        fputs("[if else] Failed to compile \(operation.kind.rawValue) \(operation.result): \(error)\n", stderr)
                     }
                 }
 
@@ -5761,38 +5844,39 @@ public final class MPSGraphCompiler {
                 let data = Data(bytes: &floats, count: floats.count * MemoryLayout<Float>.stride)
                 return graph.constant(data, shape: op.resultType.mpsShape, dataType: op.resultType.elementType.mpsDataType)
             case .hexBytes(let hexStr):
-                let hex = hexStr.hasPrefix("0x") ? String(hexStr.dropFirst(2)) : hexStr
-                var bytes = [UInt8]()
-                var index = hex.startIndex
-                while index < hex.endIndex {
-                    let nextIndex = hex.index(index, offsetBy: 2, limitedBy: hex.endIndex) ?? hex.endIndex
-                    if let byte = UInt8(hex[index..<nextIndex], radix: 16) { bytes.append(byte) }
-                    index = nextIndex
-                }
-                return graph.constant(Data(bytes), shape: op.resultType.mpsShape, dataType: op.resultType.elementType.mpsDataType)
+                return compileHexBytesConstant(hexStr: hexStr, resultType: op.resultType, name: op.result)
             }
 
         default:
             // For unsupported operations in regions (call, scatter, gather, etc.),
-            // temporarily promote local values to the global valueMap so that
-            // compileOperation (and compileCall) can find them via getOperand().
-            // We must unconditionally overwrite — stale outer-scope entries from
-            // prior while-loop aliasing would otherwise shadow the current
-            // iteration's tensors, causing wrong results (e.g. LU decomposition).
+            // temporarily promote local values and types to the global maps so
+            // compileOperation can resolve them via getOperand()/typeMap.
             var savedValues: [String: MPSGraphTensor?] = [:]
+            var savedTypes: [String: TensorType?] = [:]
             for operand in op.operands {
                 if let tensor = localValueMap[operand] {
-                    savedValues[operand] = valueMap[operand] // save previous (may be nil)
+                    savedValues[operand] = valueMap[operand]
                     valueMap[operand] = tensor
+                }
+                if let ty = regionValueTypes[operand] {
+                    savedTypes[operand] = typeMap[operand]
+                    typeMap[operand] = ty
                 }
             }
             let result = try compileOperation(op)
-            // Restore original valueMap entries to avoid polluting outer scope
+            // Restore original valueMap and typeMap entries
             for (key, original) in savedValues {
                 if let orig = original {
                     valueMap[key] = orig
                 } else {
                     valueMap.removeValue(forKey: key)
+                }
+            }
+            for (key, original) in savedTypes {
+                if let orig = original {
+                    typeMap[key] = orig
+                } else {
+                    typeMap.removeValue(forKey: key)
                 }
             }
             return result

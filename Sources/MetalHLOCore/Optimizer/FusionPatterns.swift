@@ -460,8 +460,14 @@ public struct AttentionPattern: HLOPattern {
         in function: HLOFunction,
         definingOps: [String: (op: HLOOperation, index: Int)]
     ) -> PatternMatch? {
-        // Attention ends with dotGeneral (Weights @ V)
+        // Attention ends with dotGeneral (Weights @ V) with standard leading batching dims.
         guard op.kind == .dotGeneral else { return nil }
+        if let dn = op.attributes.dotDimensionNumbers {
+            guard dn.lhsBatchingDimensions == Array(0..<dn.lhsBatchingDimensions.count),
+                  dn.rhsBatchingDimensions == Array(0..<dn.rhsBatchingDimensions.count) else {
+                return nil
+            }
+        }
 
         // The LHS of final dot should come from softmax (divide op in our decomposed form)
         // or directly if softmax is already fused

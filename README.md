@@ -7,16 +7,26 @@ programs on Apple Silicon GPUs. It ships Swift, C, and
 [PJRT](https://github.com/openxla/xla/tree/main/xla/pjrt/c) APIs, so it works as a JAX
 backend or as a standalone library for anything that emits StableHLO.
 
-- **JAX backend** via the standard PJRT plugin — `import jax` runs on the Apple GPU.
-- **Three execution backends** — MPSGraph (broad compatibility), custom Metal / Metal 4
-  MPP kernels (peak performance — **1.32× (32%) faster than MLX** geomean across 65
-  benchmarks at `-O3` on Apple M5 Pro, winning all 8 categories), and heterogeneous
-  GPU+ANE+CPU (parallel execution across all three compute units sharing unified memory).
+- **JAX & Tlaloc PJRT backend** via the standard PJRT C API plugin — runs both Python
+  `jax` and Kotlin [Tlaloc](https://github.com/pedronahum/tlaloc) workloads on the Apple
+  GPU, with direct single-copy host↔device buffer transfers, `CompileOptionsProto`
+  (`O0`–`O3` + `env_option_overrides`), v2 executable serialization, and live/peak
+  device memory stats (`pjrt_device_memory_stats`).
+- **Three execution backends** — MPSGraph (broad compatibility & native control flow),
+  custom Metal / Metal 4 MPP kernels (peak performance — **1.32× (32%) faster than MLX**
+  geomean across 65 benchmarks at `-O3` on Apple M5 Pro, winning all 8 categories), and
+  heterogeneous GPU+ANE+CPU (parallel execution across all three compute units sharing
+  unified memory).
 - **XLA-style optimizer (O0–O3)** — simplification, canonicalization, producer-consumer
-  fusion, MatMul/Conv epilogue fusion, register-resident FlashAttention-2, and memory-aware
-  scheduling.
-- **Training support** — full forward and backward passes; verified end-to-end against
-  JAX CPU on ResNet18 (**8.7× faster**), nanoGPT, and Flax models.
+  fusion (including mixed-type compare/select/broadcast chains and exact-arithmetic FP
+  ordering), MatMul/Conv epilogue fusion, register-resident FlashAttention-2, and an
+  O(N²) `StaticMemoryPlanner` + O(N log N) memory-aware scheduler with zero-copy
+  `optimization_barrier` rematerialization views.
+- **Training & LLM serving support** — full forward and backward passes; verified
+  end-to-end against JAX CPU on ResNet18 (**8.7× faster**), nanoGPT, and Flax models,
+  and across **238/238 executed tests** in Tlaloc's `runtime-pjrt` device suite (MoE
+  `chlo.ragged_dot`, paged attention, FP8/NVFP4 quantized paths, speculative decode,
+  remat training, and StableHLO token sampling).
 
 Tested against **JAX 0.12.2**, **Flax 0.12.12**, and **optax 0.2.9** (Python 3.12+;
 `flax.linen` works out of the box, while upstream `flax 0.12.12`'s `nnx` imports the
@@ -227,19 +237,19 @@ workloads need.
 | **Unary** | negate, abs, exp, log, sqrt, rsqrt, sin, cos, tan, tanh, floor, ceil, sign, logistic, is_finite, expm1, log1p, cbrt, round_nearest_afz, round_nearest_even |
 | **Bitwise** | not, and, or, xor, shift_left, shift_right_arithmetic, shift_right_logical, popcnt |
 | **Type conversion** | convert, bitcast_convert, reduce_precision |
-| **Matrix** | dot, dot_general, transpose, reshape, broadcast_in_dim, reverse |
+| **Matrix** | dot, dot_general (default TF32 MPP & exact FP32 via `precision = [HIGHEST, HIGHEST]` / `algorithm`), chlo.ragged_dot, transpose, reshape, broadcast_in_dim, reverse |
 | **Dynamic shape** | dynamic_slice, dynamic_update_slice, dynamic_reshape, dynamic_broadcast_in_dim, dynamic_pad, dynamic_iota, dynamic_gather |
 | **Reduction** | reduce (sum/max/min/mean), reduce_window, argmax/argmin, cumulative (cumsum/cumprod/cummax/cumlogsumexp) |
 | **Normalization** | batch_norm_inference, batch_norm_training, batch_norm_grad |
 | **FFT** | fft (FFT, IFFT, RFFT, IRFFT) |
-| **Sorting** | sort / argsort / lexsort (stable, any axis), top_k, searchsorted |
+| **Sorting** | sort / argsort / lexsort (stable, any axis), top_k (`chlo.top_k`), searchsorted |
 | **Special** | erf, lgamma, digamma |
 | **Comparison** | compare (EQ/NE/LT/LE/GT/GE), select, clamp |
 | **Indexing** | slice, pad, concatenate, gather, scatter, select_and_scatter |
 | **Convolution** | convolution |
 | **RNG** | rng (uniform, normal), rng_bit_generator (threefry2x32, bit-exact with JAX) |
 | **Control flow** | while, if (`cond`), case (`switch`), optimization_barrier (`remat`) |
-| **Constants** | constant, iota |
+| **Constants** | constant (including lossless 64-bit integer constants), iota |
 | **Quantization** | uniform_quantize, uniform_dequantize |
 | **Complex** | complex, real, imag |
 | **Custom calls** | fused attention (FlashAttention-2) / depth-attention / layer_norm / rms_norm / matmul-bias-activation / conv-bias-activation / ffn / softmax / gelu / rope |
@@ -291,6 +301,16 @@ Full historical and architecture benchmarks are in **[docs/BENCHMARKS.md](docs/B
   (1.25× slower / 0.80× MLX speed)**, where GPU-busy (~60.8 ms) already matches MLX's
   entire step; the residual is host dispatch overhead on reverse-mode autodiff graphs. See
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md#end-to-end-training-gap-nanogpt--investigation-status).
+- **Tlaloc (Kotlin PJRT, Apple M5 Pro, macOS 26.6.2)** — **238/238 executed `runtime-pjrt`
+  tests passing** (0 failures), including rematerialized training (2.2×–3.1× lower peak
+  device memory), MoE (`chlo.ragged_dot`), FP8/NVFP4 quantized inference, Inkling
+  speculative decode, Qwen4-Exp/MTP, and StableHLO token sampling. On
+  `examples/training-step-on-device` (2-layer CausalLM, 311,936 params, batch 4×16,
+  parity ≤ `2.0e-6`), on-device donated AdamW runs in **1.30 ms/step** (**437.8×** over
+  Tlaloc's JVM host interpreter); on Tlaloc's `BenchRegistry`, MetalHLO `-O2` beats `-O0`
+  MPSGraph by **1.94×** on `log_softmax_cross_entropy_grad_256x32k` (`3.18 ms` vs `6.18 ms`)
+  and **1.76×** on `causal_lm_device_adamw_step` (`1.28 ms` vs `2.25 ms`) with 33.5 MB
+  lower peak device memory.
 - **Multi-backend (M1)** — across MetalHLO's own backends, custom Metal kernels beat
   MPSGraph 1.2–3.4× on element-wise ops, batch norm, transpose/reshape, and MLP/FFN
   inference; MPSGraph remains available for broad op coverage and large-batch training.

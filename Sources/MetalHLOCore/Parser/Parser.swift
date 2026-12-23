@@ -11,6 +11,8 @@ public final class Parser {
     private let lexer: Lexer
     private var currentToken: Token
     private var peekedToken: Token?
+    private var pendingExactInt64Scalar: Int64?
+    private var pendingExactInt64Array: [Int64]?
 
     // MARK: - Initialization
 
@@ -243,17 +245,41 @@ public final class Parser {
                 let resolvedOperands = op.operands.map { resolveAlias($0, aliases: valueAliases) }
                 tupleOperands[op.result] = resolvedOperands
             } else if op.kind == .optimizationBarrier {
-                // Identity barrier: result i aliases operand i. Resolve any
-                // aliases in the operands first, then map each result name to
-                // its corresponding input. Downstream references use %name#i,
-                // which the lexer rewrites to %name.i; the single-result form
-                // %name maps to operand 0.
+                // Keep optimization_barrier as explicit scheduling/CSE barrier ops.
+                // Each result `i` depends on ALL barrier operands (preventing
+                // reordering across the barrier) while aliasing operand `i` at
+                // runtime with zero memory/kernel overhead.
                 let resolvedOperands = op.operands.map { resolveAlias($0, aliases: valueAliases) }
-                for (i, src) in resolvedOperands.enumerated() {
-                    valueAliases["\(op.result).\(i)"] = src
-                }
-                if let first = resolvedOperands.first {
-                    valueAliases[op.result] = first
+                let resultTypes = op.attributes.barrierResultTypes ?? [op.resultType]
+                if resolvedOperands.count == 1 && op.resultCount == 1 {
+                    var bAttrs = op.attributes
+                    bAttrs.axis = 0
+                    bAttrs.barrierResultTypes = nil
+                    operations.append(HLOOperation(
+                        result: op.result,
+                        kind: .optimizationBarrier,
+                        operands: resolvedOperands,
+                        resultType: resultTypes[0],
+                        attributes: bAttrs
+                    ))
+                    valueAliases["\(op.result).0"] = op.result
+                } else {
+                    for i in 0..<resolvedOperands.count {
+                        var bAttrs = op.attributes
+                        bAttrs.axis = i
+                        bAttrs.barrierResultTypes = nil
+                        let rType = i < resultTypes.count ? resultTypes[i] : op.resultType
+                        operations.append(HLOOperation(
+                            result: "\(op.result).\(i)",
+                            kind: .optimizationBarrier,
+                            operands: resolvedOperands,
+                            resultType: rType,
+                            attributes: bAttrs
+                        ))
+                    }
+                    if !resolvedOperands.isEmpty {
+                        valueAliases[op.result] = "\(op.result).0"
+                    }
                 }
             } else if op.kind == .allReduce {
                 // Cross-replica all-reduce. On a single device the replica group
@@ -1106,6 +1132,14 @@ public final class Parser {
             )
         }
 
+        // CHLO ragged_dot: expand into standard StableHLO ops (prefix-sum group
+        // bounds + mask + batched/grouped dot_general). Supports both non-contracting
+        // (rows grouped, rhs has group axis 0) and contracting (grouped axis 0
+        // contracted, output has group axis 0) modes.
+        if opName == "chlo.ragged_dot" {
+            return try parseAndExpandChloRaggedDot(result: result)
+        }
+
         // CHLO special functions: expanded into elementwise StableHLO ops.
         if opName == "chlo.lgamma" || opName == "chlo.digamma" || opName == "chlo.polygamma" {
             let (operands, _, resultType) = try parseOperationBody(
@@ -1150,6 +1184,238 @@ public final class Parser {
             attributes: attributes,
             resultCount: resultCount
         )
+    }
+
+    /// Parses `"chlo.ragged_dot"(%lhs, %rhs, %group_sizes) <{...}> : (lhsT, rhsT, sizesT) -> outT`
+    /// and expands it into standard StableHLO ops so both MPSGraph and Metal codegen execute it.
+    private func parseAndExpandChloRaggedDot(result: String) throws -> HLOOperation {
+        var operands: [String] = []
+        try expect(.leftParen)
+        if !check(.rightParen) {
+            repeat {
+                operands.append(try parsePercentIdentifier())
+            } while match(.comma)
+        }
+        try expect(.rightParen)
+        guard operands.count == 3 else {
+            throw ParseError.invalidOperation(
+                "chlo.ragged_dot expects 3 operands (lhs, rhs, group_sizes), got \(operands.count)",
+                location: currentToken.location
+            )
+        }
+
+        var lhsContracting: [Int] = []
+        var rhsContracting: [Int] = []
+        var lhsRagged: [Int] = []
+        var rhsGroup: [Int] = []
+        var exactFp32 = false
+
+        // Parse optional inherent attribute dict `<{ ... }>` or `{ ... }`
+        let hasAngle = match(.leftAngle)
+        if match(.leftBrace) {
+            skipNewlines()
+            while !check(.rightBrace) && !check(.eof) {
+                if checkIdentifier("ragged_dot_dimension_numbers") {
+                    advance()
+                    try expect(.equal)
+                    // `#chlo.ragged_dot<lhs_batching_dimensions = [], ...>`
+                    while !check(.leftAngle) && !check(.eof) { advance() }
+                    try expect(.leftAngle)
+                    while !check(.rightAngle) && !check(.eof) {
+                        if checkIdentifier("lhs_contracting_dimensions") {
+                            advance(); try expect(.equal); lhsContracting = try parseDimensionList()
+                        } else if checkIdentifier("rhs_contracting_dimensions") {
+                            advance(); try expect(.equal); rhsContracting = try parseDimensionList()
+                        } else if checkIdentifier("lhs_ragged_dimensions") {
+                            advance(); try expect(.equal); lhsRagged = try parseDimensionList()
+                        } else if checkIdentifier("rhs_group_dimensions") {
+                            advance(); try expect(.equal); rhsGroup = try parseDimensionList()
+                        } else {
+                            advance()
+                        }
+                        _ = match(.comma)
+                    }
+                    try expect(.rightAngle)
+                } else if checkIdentifier("precision_config") {
+                    advance()
+                    try expect(.equal)
+                    if check(.leftBracket) {
+                        var depth = 0
+                        repeat {
+                            if check(.leftBracket) { depth += 1 }
+                            else if check(.rightBracket) { depth -= 1 }
+                            if currentToken.text == "HIGHEST" { exactFp32 = true }
+                            advance()
+                        } while depth > 0 && !check(.eof)
+                    } else {
+                        skipBalancedAttributeValue()
+                    }
+                } else {
+                    skipBalancedAttributeValue()
+                }
+                _ = match(.comma)
+                skipNewlines()
+            }
+            try expect(.rightBrace)
+        }
+        if hasAngle { try expect(.rightAngle) }
+
+        // Type signature: (lhsT, rhsT, sizesT) -> outT
+        try expect(.colon)
+        try expect(.leftParen)
+        let lhsType = try parseTensorType()
+        try expect(.comma)
+        let rhsType = try parseTensorType()
+        try expect(.comma)
+        let sizesType = try parseTensorType()
+        try expect(.rightParen)
+        try expect(.arrow)
+        let outType = try parseTensorType()
+        isGenericForm = false
+
+        let lhs = operands[0]
+        let rhs = operands[1]
+        let sizes = operands[2]
+        guard sizesType.shape.count == 1, lhsType.shape.count == 2 else {
+            throw ParseError.unsupportedFeature(
+                "chlo.ragged_dot currently supports rank-2 lhs and rank-1 group_sizes",
+                location: currentToken.location
+            )
+        }
+        let G = sizesType.shape[0]
+        let M = lhsType.shape[0]
+        let K = lhsType.shape[1]
+        let idxDT = sizesType.elementType
+        let outDT = outType.elementType
+
+        var counter = 0
+        var ops: [HLOOperation] = []
+        func emit(_ kind: HLOOpKind, _ opnds: [String], _ type: TensorType, _ attrs: HLOAttributes = HLOAttributes()) -> String {
+            counter += 1
+            let name = "\(result)_rd\(counter)"
+            ops.append(HLOOperation(result: name, kind: kind, operands: opnds, resultType: type, attributes: attrs))
+            return name
+        }
+        func constOp(_ value: Double, _ type: TensorType) -> String {
+            var a = HLOAttributes()
+            a.constantValue = .splat(value, type)
+            return emit(.constant, [], type, a)
+        }
+        func iotaOp(_ dim: Int, _ shape: [Int]) -> String {
+            var a = HLOAttributes()
+            a.iotaDimension = dim
+            return emit(.iota, [], TensorType(shape: shape, elementType: idxDT), a)
+        }
+        func bc(_ x: String, _ dims: [Int], _ shape: [Int], _ dt: ElementType) -> String {
+            var a = HLOAttributes()
+            a.dimensions = dims
+            a.inputElementTypes = [dt]
+            return emit(.broadcastInDim, [x], TensorType(shape: shape, elementType: dt), a)
+        }
+        func cmp(_ dir: ComparisonDirection, _ a: String, _ b: String, _ shape: [Int]) -> String {
+            var attrs = HLOAttributes()
+            attrs.comparisonDirection = dir
+            attrs.inputElementTypes = [idxDT, idxDT]
+            return emit(.compare, [a, b], TensorType(shape: shape, elementType: .int1), attrs)
+        }
+        func sel(_ p: String, _ t: String, _ f: String, _ shape: [Int], _ dt: ElementType) -> String {
+            var attrs = HLOAttributes()
+            attrs.inputElementTypes = [.int1, dt, dt]
+            return emit(.select, [p, t, f], TensorType(shape: shape, elementType: dt), attrs)
+        }
+        func convIfNeeded(_ x: String, from srcDT: ElementType, to dstDT: ElementType, shape: [Int]) -> String {
+            if srcDT == dstDT { return x }
+            var a = HLOAttributes()
+            a.inputElementTypes = [srcDT]
+            return emit(.convert, [x], TensorType(shape: shape, elementType: dstDT), a)
+        }
+
+        // Step 1: Prefix sums of group_sizes -> ends[G], starts[G] = ends - sizes.
+        let rowG = iotaOp(0, [G, G])
+        let colG = iotaOp(1, [G, G])
+        let leMask = cmp(.le, colG, rowG, [G, G])
+        let sizesGG = bc(sizes, [1], [G, G], idxDT)
+        let zeroGG = constOp(0, TensorType(shape: [G, G], elementType: idxDT))
+        let maskedSizes = sel(leMask, sizesGG, zeroGG, [G, G], idxDT)
+        let zeroIdx = constOp(0, TensorType(shape: [], elementType: idxDT))
+        var sumAttrs = HLOAttributes()
+        sumAttrs.dimensions = [1]
+        sumAttrs.reductionKind = .sum
+        sumAttrs.inputElementTypes = [idxDT, idxDT]
+        let ends = emit(.reduce, [maskedSizes, zeroIdx], TensorType(shape: [G], elementType: idxDT), sumAttrs)
+        var subAttrs = HLOAttributes()
+        subAttrs.inputElementTypes = [idxDT, idxDT]
+        let starts = emit(.subtract, [ends, sizes], TensorType(shape: [G], elementType: idxDT), subAttrs)
+
+        // Step 2: Membership mask inGroup[G, M] = (m >= starts[g]) && (m < ends[g]).
+        let mIdx = iotaOp(1, [G, M])
+        let startsGM = bc(starts, [0], [G, M], idxDT)
+        let endsGM = bc(ends, [0], [G, M], idxDT)
+        let geStart = cmp(.ge, mIdx, startsGM, [G, M])
+        let ltEnd = cmp(.lt, mIdx, endsGM, [G, M])
+        var andAttrs = HLOAttributes()
+        andAttrs.inputElementTypes = [.int1, .int1]
+        let inGroup = emit(.and, [geStart, ltEnd], TensorType(shape: [G, M], elementType: .int1), andAttrs)
+
+        // Convert lhs/rhs to outDT if mixed precision (e.g. bf16 inputs -> f32 output).
+        let lhsCompute = convIfNeeded(lhs, from: lhsType.elementType, to: outDT, shape: lhsType.shape)
+        let rhsCompute = convIfNeeded(rhs, from: rhsType.elementType, to: outDT, shape: rhsType.shape)
+
+        let inGroupGMK = bc(inGroup, [0, 1], [G, M, K], .int1)
+        let lhsGMK = bc(lhsCompute, [1, 2], [G, M, K], outDT)
+        let zeroGMK = constOp(0.0, TensorType(shape: [G, M, K], elementType: outDT))
+        let lhsMasked = sel(inGroupGMK, lhsGMK, zeroGMK, [G, M, K], outDT)
+
+        if !rhsGroup.isEmpty {
+            // Non-contracting (rows) mode:
+            //   lhs[M, K], rhs[G, K, N] (rhsContract=[1]) or [G, N, K] (rhsContract=[2]) -> out[M, N].
+            guard lhsRagged == [0], rhsGroup == [0], lhsContracting == [1],
+                  rhsType.shape.count == 3, rhsContracting.count == 1 else {
+                throw ParseError.unsupportedFeature(
+                    "chlo.ragged_dot unsupported non-contracting dims",
+                    location: currentToken.location
+                )
+            }
+            let N = outType.shape[1]
+            var dotAttrs = HLOAttributes()
+            dotAttrs.dotDimensionNumbers = DotDimensionNumbers(
+                lhsBatchingDimensions: [0],
+                rhsBatchingDimensions: [0],
+                lhsContractingDimensions: [2],
+                rhsContractingDimensions: rhsContracting
+            )
+            dotAttrs.inputElementTypes = [outDT, outDT]
+            dotAttrs.exactFp32 = exactFp32
+            let batched = emit(.dotGeneral, [lhsMasked, rhsCompute], TensorType(shape: [G, M, N], elementType: outDT), dotAttrs)
+            let zeroOut = constOp(0.0, TensorType(shape: [], elementType: outDT))
+            var redAttrs = HLOAttributes()
+            redAttrs.dimensions = [0]
+            redAttrs.reductionKind = .sum
+            redAttrs.inputElementTypes = [outDT, outDT]
+            pendingExpansion.append(contentsOf: ops)
+            return HLOOperation(result: result, kind: .reduce, operands: [batched, zeroOut], resultType: outType, attributes: redAttrs)
+        } else {
+            // Contracting mode:
+            //   lhs[M, K], rhs[M, N] -> out[G, K, N], contracting M (lhs dim 1 of [G,M,K], rhs dim 0 of [M,N]).
+            guard lhsRagged == [0], lhsContracting == [0], rhsContracting == [0],
+                  rhsType.shape.count == 2 else {
+                throw ParseError.unsupportedFeature(
+                    "chlo.ragged_dot unsupported contracting dims",
+                    location: currentToken.location
+                )
+            }
+            var dotAttrs = HLOAttributes()
+            dotAttrs.dotDimensionNumbers = DotDimensionNumbers(
+                lhsBatchingDimensions: [],
+                rhsBatchingDimensions: [],
+                lhsContractingDimensions: [1],
+                rhsContractingDimensions: [0]
+            )
+            dotAttrs.inputElementTypes = [outDT, outDT]
+            dotAttrs.exactFp32 = exactFp32
+            pendingExpansion.append(contentsOf: ops)
+            return HLOOperation(result: result, kind: .dotGeneral, operands: [lhsMasked, rhsCompute], resultType: outType, attributes: dotAttrs)
+        }
     }
 
     /// Host-callback custom_call targets that JAX emits for side-effecting host
@@ -1344,7 +1610,7 @@ public final class Parser {
         // top_k arrives as a single 2-result op (values, indices). We model it
         // with two single-result kinds; parse it under .topKValues here and the
         // function-body loop splits off the .topKIndices companion op.
-        if opName == "top_k" {
+        if opName == "top_k" || name == "chlo.top_k" {
             return .topKValues
         }
 
@@ -1397,53 +1663,76 @@ public final class Parser {
             (operands, attributes) = try parseIotaOperandsAndAttributes()
         } else if kind == .optimizationBarrier {
             // optimization_barrier %a, %b : t0, t1  (variadic identity).
-            // Parse the operands, then consume the comma-separated type list
-            // (one type per result). The op is eliminated via alias resolution
-            // in the main loop, so the result type here is informational.
+            // Parse operands and all result types so each split barrier op
+            // carries its exact result type.
             while check(.percentIdentifier) {
                 let operand = try parsePercentIdentifier()
                 operands.append(operand)
                 _ = match(.comma)
             }
             try expect(.colon)
-            let firstType = try parseTensorType()
+            var types: [TensorType] = []
+            types.append(try parseTensorType())
             while match(.comma) {
-                _ = try parseTensorType()
+                types.append(try parseTensorType())
             }
-            return (operands, attributes, firstType)
+            attributes.barrierResultTypes = types
+            return (operands, attributes, types[0])
         } else if kind == .topKValues {
-            // top_k %x {k = K} : (intype) -> (vtype, itype)
+            // Supports both:
+            //   stablehlo.top_k %x {k = K} : (intype) -> (vtype, itype)
+            //   chlo.top_k(%x, k = K) : intype -> (vtype, itype)
             // Parsed under .topKValues; the values type becomes resultType and
             // the indices type is stashed so the main loop can split off the
             // .topKIndices op. top_k always operates on the last axis.
-            let operand = try parsePercentIdentifier()
-            operands.append(operand)
-            _ = match(.comma)
-            // Attribute block: { k = K }
-            if match(.leftBrace) {
-                while !check(.rightBrace) && !check(.eof) {
+            if match(.leftParen) {
+                let operand = try parsePercentIdentifier()
+                operands.append(operand)
+                while match(.comma) {
                     if checkIdentifier("k") {
                         try expectIdentifier("k")
                         try expect(.equal)
                         attributes.topK = try parseInteger()
                     } else {
-                        advance()
+                        skipBalancedAttributeValue()
                     }
-                    _ = match(.comma)
                 }
-                try expect(.rightBrace)
+                try expect(.rightParen)
+            } else {
+                let operand = try parsePercentIdentifier()
+                operands.append(operand)
+                _ = match(.comma)
+                // Attribute block: { k = K }
+                if match(.leftBrace) {
+                    while !check(.rightBrace) && !check(.eof) {
+                        if checkIdentifier("k") {
+                            try expectIdentifier("k")
+                            try expect(.equal)
+                            attributes.topK = try parseInteger()
+                        } else {
+                            advance()
+                        }
+                        _ = match(.comma)
+                    }
+                    try expect(.rightBrace)
+                }
             }
-            // Type signature: (intype) -> (vtype, itype)
+            // Type signature: (intype) -> (vtype, itype) or intype -> (vtype, itype)
             try expect(.colon)
-            try expect(.leftParen)
-            _ = try parseTensorType()  // input type (operand type)
-            try expect(.rightParen)
+            let inputType: TensorType
+            if match(.leftParen) {
+                inputType = try parseTensorType()
+                try expect(.rightParen)
+            } else {
+                inputType = try parseTensorType()
+            }
             try expect(.arrow)
             try expect(.leftParen)
             let valuesType = try parseTensorType()
             try expect(.comma)
             let indicesType = try parseTensorType()
             try expect(.rightParen)
+            attributes.inputElementTypes = [inputType.elementType]
             attributes.topKIndexType = indicesType
             return (operands, attributes, valuesType)
         } else if kind == .getTupleElement {
@@ -1569,6 +1858,27 @@ public final class Parser {
             attributes.argReduceIndexType = indexType
         } else {
             resultType = try parseTypeSignature(for: kind)
+        }
+
+        // Preserve exact 64-bit integer constants that lose precision in Double (> 2^53).
+        if kind == .constant {
+            if let exactScalar = pendingExactInt64Scalar {
+                pendingExactInt64Scalar = nil
+                if resultType.elementType == .int64 || resultType.elementType == .uint64 {
+                    let count = max(1, resultType.shape.reduce(1, *))
+                    let hex = encodeInt64HexBytes(repeating: exactScalar, count: count)
+                    attributes.constantValue = .hexBytes(hex)
+                }
+            } else if let exactArr = pendingExactInt64Array {
+                pendingExactInt64Array = nil
+                if resultType.elementType == .int64 || resultType.elementType == .uint64 {
+                    let hex = encodeInt64HexBytes(exactArr)
+                    attributes.constantValue = .hexBytes(hex)
+                }
+            }
+        } else {
+            pendingExactInt64Scalar = nil
+            pendingExactInt64Array = nil
         }
 
         // For reduce operations, skip the optional reducer block that follows the type.
@@ -1919,6 +2229,21 @@ public final class Parser {
             try expect(.rightParen)
             attributes.whileRegions = WhileRegions(condition: condRegion, body: bodyRegion)
             skipNewlines()
+        } else if kind == .ifOp && check(.leftParen) {
+            // Generic-form stablehlo.if: ({ then... }, { else... })
+            try expect(.leftParen)
+            skipNewlines()
+            let thenRegion = try parseRegion()
+            skipNewlines()
+            var elseRegion: Region? = nil
+            if match(.comma) {
+                skipNewlines()
+                elseRegion = try parseRegion()
+                skipNewlines()
+            }
+            try expect(.rightParen)
+            attributes.ifRegions = IfRegions(thenBranch: thenRegion, elseBranch: elseRegion)
+            skipNewlines()
         } else if kind == .map && check(.leftParen) {
             // stablehlo.map carries a full per-element computation region, not a
             // single reduction kind. Capture the whole region so codegen can
@@ -2094,22 +2419,28 @@ public final class Parser {
         // Check which format we're parsing
         if check(.leftParen) {
             // Format 1: (%input init: %init) [, (%input2 init: %init2)]
-            // Supports multi-input reduce used by argmax/argmin
+            // Supports multi-input reduce used by argmax/argmin.
+            // Store in canonical StableHLO operand order: [in0, in1, ..., init0, init1, ...]
+            // so single-input gives [in0, init0] and multi-input gives [in0, in1, init0, init1],
+            // matching generic form and the parser's multi-input reduce splitter.
+            var inputs: [String] = []
+            var inits: [String] = []
             repeat {
                 try expect(.leftParen)
 
                 // Parse input operand
                 let inputOperand = try parsePercentIdentifier()
-                operands.append(inputOperand)
+                inputs.append(inputOperand)
 
                 // Parse "init:" and init operand
                 try expectIdentifier("init")
                 try expect(.colon)
                 let initOperand = try parsePercentIdentifier()
-                operands.append(initOperand)
+                inits.append(initOperand)
 
                 try expect(.rightParen)
             } while match(.comma) && check(.leftParen)
+            operands = inputs + inits
         } else {
             // Format 2: %input, %init
             // Parse input operand
@@ -2309,7 +2640,9 @@ public final class Parser {
             attributes = try parseReduceAttributes()
 
         case .dotGeneral:
-            attributes.dotDimensionNumbers = try parseDotDimensionNumbers()
+            var exactFp32 = false
+            attributes.dotDimensionNumbers = try parseDotDimensionNumbers(exactFp32: &exactFp32)
+            attributes.exactFp32 = exactFp32
 
         case .gather:
             attributes.gatherDimensionNumbers = try parseGatherDimensionNumbers()
@@ -3433,7 +3766,43 @@ public final class Parser {
             }
             let op = try parseOperation()
             operations.append(contentsOf: takePendingExpansion())
-            operations.append(op)
+            if op.kind == .topKValues {
+                operations.append(HLOOperation(
+                    result: "\(op.result).0",
+                    kind: .topKValues,
+                    operands: op.operands,
+                    resultType: op.resultType,
+                    attributes: op.attributes
+                ))
+                if let indexType = op.attributes.topKIndexType {
+                    operations.append(HLOOperation(
+                        result: "\(op.result).1",
+                        kind: .topKIndices,
+                        operands: op.operands,
+                        resultType: indexType,
+                        attributes: op.attributes
+                    ))
+                }
+            } else if op.kind == .sort && op.resultCount >= 2 && op.operands.count >= 2 {
+                let n = op.operands.count
+                let k = min(n, max(1, op.attributes.sortNumKeys ?? (n - 1)))
+                let keys = Array(op.operands.prefix(k))
+                for i in 0..<n {
+                    let payload = op.operands[i]
+                    let resultType = operations.last(where: { $0.result == payload })?.resultType
+                        ?? arguments.first(where: { $0.name == payload })?.type
+                        ?? op.resultType
+                    operations.append(HLOOperation(
+                        result: "\(op.result).\(i)",
+                        kind: .sortResult,
+                        operands: keys + [payload],
+                        resultType: resultType,
+                        attributes: op.attributes
+                    ))
+                }
+            } else {
+                operations.append(op)
+            }
             skipNewlines()
         }
 
@@ -3766,6 +4135,8 @@ public final class Parser {
     // MARK: - Attribute Parsing Helpers
 
     private func parseConstantValue() throws -> ConstantValue {
+        pendingExactInt64Scalar = nil
+        pendingExactInt64Array = nil
         try expectKeyword(.dense)
         try expect(.leftAngle)
 
@@ -3787,7 +4158,12 @@ public final class Parser {
             value = .scalar(0.0)
         } else if check(.leftBracket) {
             // Dense array
-            let values = try parseDenseArray()
+            var intValues: [Int64] = []
+            var hasImpreciseInt64 = false
+            let values = try parseDenseArray(intValues: &intValues, hasImpreciseInt64: &hasImpreciseInt64)
+            if hasImpreciseInt64 && intValues.count == values.count {
+                pendingExactInt64Array = intValues
+            }
             // We'll get the type from the type signature later
             value = .dense(values, TensorType(shape: [], elementType: .float32))
         } else if case .float(let f) = currentToken.kind {
@@ -3796,7 +4172,13 @@ public final class Parser {
         } else if case .integer(let i) = currentToken.kind {
             // In MLIR, hex integers in dense<> represent float bit patterns
             // (e.g., 0xFF800000 is -inf as f32, not the integer 4286578688)
-            let doubleValue = integerToConstantDouble(i, text: currentToken.text)
+            let text = currentToken.text
+            let isHex = text.hasPrefix("0x") || text.hasPrefix("0X")
+                || text.hasPrefix("-0x") || text.hasPrefix("-0X")
+            let doubleValue = integerToConstantDouble(i, text: text)
+            if !isHex && Int64(exactly: doubleValue) != i {
+                pendingExactInt64Scalar = i
+            }
             advance()
             value = .scalar(doubleValue)
         } else {
@@ -3808,6 +4190,39 @@ public final class Parser {
 
         try expect(.rightAngle)
         return value
+    }
+
+    private func encodeInt64HexBytes(repeating value: Int64, count: Int) -> String {
+        let hexChars: [UInt8] = Array("0123456789ABCDEF".utf8)
+        var le = value.littleEndian
+        var single = [UInt8]()
+        single.reserveCapacity(16)
+        withUnsafeBytes(of: &le) { raw in
+            for b in raw {
+                single.append(hexChars[Int(b >> 4)])
+                single.append(hexChars[Int(b & 0xF)])
+            }
+        }
+        var out = [UInt8]()
+        out.reserveCapacity(single.count * count)
+        for _ in 0..<count { out.append(contentsOf: single) }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    private func encodeInt64HexBytes(_ values: [Int64]) -> String {
+        let hexChars: [UInt8] = Array("0123456789ABCDEF".utf8)
+        var out = [UInt8]()
+        out.reserveCapacity(values.count * 16)
+        for v in values {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { raw in
+                for b in raw {
+                    out.append(hexChars[Int(b >> 4)])
+                    out.append(hexChars[Int(b & 0xF)])
+                }
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     /// Converts an integer token to a Double for use in a constant value.
@@ -3831,7 +4246,10 @@ public final class Parser {
         }
     }
 
-    private func parseDenseArray() throws -> [Double] {
+    private func parseDenseArray(
+        intValues: inout [Int64],
+        hasImpreciseInt64: inout Bool
+    ) throws -> [Double] {
         try expect(.leftBracket)
         var values: [Double] = []
 
@@ -3839,13 +4257,21 @@ public final class Parser {
             repeat {
                 if check(.leftBracket) {
                     // Nested array
-                    let nested = try parseDenseArray()
+                    let nested = try parseDenseArray(intValues: &intValues, hasImpreciseInt64: &hasImpreciseInt64)
                     values.append(contentsOf: nested)
                 } else if case .float(let f) = currentToken.kind {
                     values.append(f)
                     advance()
                 } else if case .integer(let i) = currentToken.kind {
-                    values.append(integerToConstantDouble(i, text: currentToken.text))
+                    let text = currentToken.text
+                    let isHex = text.hasPrefix("0x") || text.hasPrefix("0X")
+                        || text.hasPrefix("-0x") || text.hasPrefix("-0X")
+                    let d = integerToConstantDouble(i, text: text)
+                    values.append(d)
+                    if !isHex {
+                        intValues.append(i)
+                        if Int64(exactly: d) != i { hasImpreciseInt64 = true }
+                    }
                     advance()
                 } else if checkKeyword(.true_) || checkKeyword(.false_) {
                     // i1 arrays: dense<[true, false, ...]>
@@ -3857,7 +4283,11 @@ public final class Parser {
                         values.append(-f)
                         advance()
                     } else if case .integer(let i) = currentToken.kind {
-                        values.append(Double(-i))
+                        let neg = 0 &- i
+                        let d = Double(neg)
+                        values.append(d)
+                        intValues.append(neg)
+                        if Int64(exactly: d) != neg { hasImpreciseInt64 = true }
                         advance()
                     }
                 }
@@ -3925,7 +4355,7 @@ public final class Parser {
         return attributes
     }
 
-    private func parseDotDimensionNumbers() throws -> DotDimensionNumbers? {
+    private func parseDotDimensionNumbers(exactFp32: inout Bool) throws -> DotDimensionNumbers? {
         var lhsBatching: [Int] = []
         var rhsBatching: [Int] = []
         var lhsContracting: [Int] = []
@@ -3982,13 +4412,41 @@ public final class Parser {
             }
 
             // Optional trailing `, precision = [HIGHEST, HIGHEST]` and
-            // `, algorithm = <lhs_precision_type = f32, ...>`. Dots run at the
-            // operands' own precision here, so both are accepted and ignored.
+            // `, algorithm = <lhs_precision_type = f32, ...>`. Record exactFp32
+            // when HIGHEST precision or explicit f32 lhs/rhs dot algorithm is
+            // requested so reduced-precision TF32 matmul kernels are bypassed.
             while check(.comma) && (peekNext().text == "precision" || peekNext().text == "algorithm") {
                 advance()
+                let attrName = currentToken.text
                 advance()
                 try expect(.equal)
-                try skipBalancedGroup()
+                let openKind = currentToken.kind
+                let closeKind: TokenKind
+                switch openKind {
+                case .leftBracket: closeKind = .rightBracket
+                case .leftAngle:   closeKind = .rightAngle
+                case .leftBrace:   closeKind = .rightBrace
+                case .leftParen:   closeKind = .rightParen
+                default:
+                    try skipBalancedGroup()
+                    continue
+                }
+                var depth = 0
+                var prevIdent = ""
+                repeat {
+                    if currentToken.kind == openKind { depth += 1 }
+                    else if currentToken.kind == closeKind { depth -= 1 }
+                    let txt = currentToken.text
+                    if attrName == "precision" && txt == "HIGHEST" {
+                        exactFp32 = true
+                    } else if attrName == "algorithm" && prevIdent == "lhs_precision_type" && txt == "f32" {
+                        exactFp32 = true
+                    }
+                    if currentToken.kind != .equal {
+                        prevIdent = txt
+                    }
+                    advance()
+                } while depth > 0 && !check(.eof)
             }
         } else {
             // No dimension numbers provided

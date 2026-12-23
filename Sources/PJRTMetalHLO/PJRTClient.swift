@@ -24,6 +24,44 @@ final class PJRTClientImpl: @unchecked Sendable {
     let devicesPtrBuffer: UnsafeMutableBufferPointer<UnsafeMutablePointer<PJRT_Device>?>
     let memoriesPtrBuffer: UnsafeMutableBufferPointer<UnsafeMutablePointer<PJRT_Memory>?>
 
+    // Device memory tracking (bytes in live PJRT buffers + peak including execution workspaces)
+    private let memLock = NSLock()
+    private var liveBufferBytes: Int64 = 0
+    private var peakBytesInUse: Int64 = 0
+
+    func recordBufferAllocated(_ bytes: Int) {
+        guard bytes > 0 else { return }
+        memLock.lock()
+        liveBufferBytes += Int64(bytes)
+        if liveBufferBytes > peakBytesInUse {
+            peakBytesInUse = liveBufferBytes
+        }
+        memLock.unlock()
+    }
+
+    func recordBufferReleased(_ bytes: Int) {
+        guard bytes > 0 else { return }
+        memLock.lock()
+        liveBufferBytes = max(0, liveBufferBytes - Int64(bytes))
+        memLock.unlock()
+    }
+
+    func recordExecutionPeak(workspaceBytes: Int, outputBytes: Int) {
+        let extra = Int64(max(0, workspaceBytes) + max(0, outputBytes))
+        memLock.lock()
+        let currentPeak = liveBufferBytes + extra
+        if currentPeak > peakBytesInUse {
+            peakBytesInUse = currentPeak
+        }
+        memLock.unlock()
+    }
+
+    func memoryStats() -> (bytesInUse: Int64, peakBytesInUse: Int64) {
+        memLock.lock()
+        defer { memLock.unlock() }
+        return (liveBufferBytes, peakBytesInUse)
+    }
+
     var devicesPtr: UnsafeMutablePointer<UnsafeMutablePointer<PJRT_Device>?>? {
         devicesPtrBuffer.baseAddress
     }

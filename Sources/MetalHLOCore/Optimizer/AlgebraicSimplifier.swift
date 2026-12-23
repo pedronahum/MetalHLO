@@ -687,26 +687,67 @@ public struct BinaryConstantFoldingRule: SimplificationRule {
               let val1 = def1.attributes.constantValue,
               let scalar1 = getScalarValue(val1) else { return nil }
 
-        // Compute the result
+        // Compute the result, using exact wrapping arithmetic for integer types
+        // (e.g. Threefry RNG key schedules add 1 to 0x7FFFFFFF in i32 and expect
+        // two's-complement wrap to -2147483648, not Double 2147483648.0).
         let result: Double
-        switch op.kind {
-        case .add:
-            result = scalar0 + scalar1
-        case .subtract:
-            result = scalar0 - scalar1
-        case .multiply:
-            result = scalar0 * scalar1
-        case .divide:
-            guard scalar1 != 0 else { return nil }  // Don't fold division by zero
-            result = scalar0 / scalar1
-        case .maximum:
-            result = max(scalar0, scalar1)
-        case .minimum:
-            result = min(scalar0, scalar1)
-        case .power:
-            result = pow(scalar0, scalar1)
-        default:
+        switch op.resultType.elementType {
+        case .int32:
+            let a = Int32(truncatingIfNeeded: Int64(scalar0))
+            let b = Int32(truncatingIfNeeded: Int64(scalar1))
+            let r: Int32
+            switch op.kind {
+            case .add:      r = a &+ b
+            case .subtract: r = a &- b
+            case .multiply: r = a &* b
+            case .divide:
+                guard b != 0 && !(a == Int32.min && b == -1) else { return nil }
+                r = a / b
+            case .maximum:  r = max(a, b)
+            case .minimum:  r = min(a, b)
+            default:        return nil
+            }
+            result = Double(r)
+        case .uint32:
+            let a = UInt32(truncatingIfNeeded: Int64(scalar0))
+            let b = UInt32(truncatingIfNeeded: Int64(scalar1))
+            let r: UInt32
+            switch op.kind {
+            case .add:      r = a &+ b
+            case .subtract: r = a &- b
+            case .multiply: r = a &* b
+            case .divide:
+                guard b != 0 else { return nil }
+                r = a / b
+            case .maximum:  r = max(a, b)
+            case .minimum:  r = min(a, b)
+            default:        return nil
+            }
+            result = Double(r)
+        case .int8, .uint8, .int16, .uint16, .int64, .uint64:
+            // Don't risk Double precision loss or missing wrap semantics on
+            // narrow/wide integer arithmetic constants; leave for runtime.
             return nil
+        default:
+            switch op.kind {
+            case .add:
+                result = scalar0 + scalar1
+            case .subtract:
+                result = scalar0 - scalar1
+            case .multiply:
+                result = scalar0 * scalar1
+            case .divide:
+                guard scalar1 != 0 else { return nil }  // Don't fold division by zero
+                result = scalar0 / scalar1
+            case .maximum:
+                result = max(scalar0, scalar1)
+            case .minimum:
+                result = min(scalar0, scalar1)
+            case .power:
+                result = pow(scalar0, scalar1)
+            default:
+                return nil
+            }
         }
 
         return .replaceWithConstant(.splat(result, op.resultType), op.resultType)

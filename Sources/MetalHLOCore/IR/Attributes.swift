@@ -255,6 +255,16 @@ public struct HLOAttributes: Sendable {
     /// Target function name for func.call operation (e.g., "closed_call").
     public var functionCallTarget: String?
 
+    /// When true, `dot` / `dot_general` explicitly requested exact fp32
+    /// arithmetic (`precision = [HIGHEST, HIGHEST]` or
+    /// `algorithm = <lhs_precision_type = f32, ...>`), so reduced-precision
+    /// TF32 matmul paths must be bypassed for this operation.
+    public var exactFp32: Bool = false
+
+    /// Result types for multi-result `optimization_barrier` ops before
+    /// splitting into per-result `.optimizationBarrier` ops.
+    public var barrierResultTypes: [TensorType]?
+
     // MARK: - Initialization
 
     public init() {}

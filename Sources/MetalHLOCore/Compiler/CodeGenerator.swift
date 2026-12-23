@@ -201,6 +201,30 @@ public final class CodeGenerator: @unchecked Sendable {
                 constantIDs: constantIDs, inputIDs: inputIDs
             )
 
+        // Optimization barrier is a zero-copy identity view of its pass-through
+        // operand (selected by `attributes.axis ?? 0`), except when the source
+        // is a constant (which lives in a separate constant buffer).
+        case .optimizationBarrier:
+            let passIdx = op.attributes.axis ?? 0
+            guard passIdx >= 0 && passIdx < op.inputs.count,
+                  let outputInfo = op.outputs.first else {
+                return nil
+            }
+            let inputID = op.inputs[passIdx]
+            if let inputView = viewMappings[inputID] {
+                return ViewResult(outputID: outputInfo.id, view: inputView)
+            }
+            if constantIDs.contains(inputID) {
+                return nil
+            }
+            let elementType = tensors[inputID]?.elementType ?? outputInfo.elementType
+            let baseView = StridedTensorView.contiguous(
+                tensorID: inputID,
+                shape: outputInfo.shape,
+                elementType: elementType
+            )
+            return ViewResult(outputID: outputInfo.id, view: baseView)
+
         // Transpose requires strided access patterns in downstream kernels
         // For now, keep as a kernel until strided kernel generation is implemented
         // case .transpose:
@@ -567,18 +591,37 @@ public final class CodeGenerator: @unchecked Sendable {
                 source += generateUnaryKernel(entryPoint: entryPoint, operation: "\(metalType)(1.0f / (1.0f + exp(-float(x))))", metalType: metalType)
             }
         case .expm1:
-            // exp(x) - 1
+            // Numerically stable expm1(x): 6-term Horner Taylor for |x| < 0.25f (immune to fastMath),
+            // exp(x) - 1.0f otherwise. Uses MSL select(falseVal, trueVal, cond) so both scalar and
+            // float4 vectorized unary kernels compile cleanly.
             if isFloat {
-                source += generateUnaryKernel(entryPoint: entryPoint, operation: "exp(x) - 1.0f", metalType: metalType)
+                source += generateUnaryKernel(
+                    entryPoint: entryPoint,
+                    operation: "select(exp(x) - 1.0f, x * (1.0f + x * (0.5f + x * (0.16666667f + x * (0.041666668f + x * (0.008333334f + x * 0.0013888889f))))), fabs(x) < 0.25f)",
+                    metalType: metalType
+                )
             } else {
-                source += generateUnaryKernel(entryPoint: entryPoint, operation: "\(metalType)(exp(float(x)) - 1.0f)", metalType: metalType)
+                source += generateUnaryKernel(
+                    entryPoint: entryPoint,
+                    operation: "\(metalType)(select(exp(float(x)) - 1.0f, float(x) * (1.0f + float(x) * (0.5f + float(x) * (0.16666667f + float(x) * (0.041666668f + float(x) * (0.008333334f + float(x) * 0.0013888889f))))), fabs(float(x)) < 0.25f))",
+                    metalType: metalType
+                )
             }
         case .log1p:
-            // log(1 + x)
+            // Numerically stable log1p(x): 8-term Horner Taylor for |x| < 0.15f (immune to fastMath),
+            // log(1.0f + x) otherwise. Uses MSL select(falseVal, trueVal, cond) for scalar & float4.
             if isFloat {
-                source += generateUnaryKernel(entryPoint: entryPoint, operation: "log(1.0f + x)", metalType: metalType)
+                source += generateUnaryKernel(
+                    entryPoint: entryPoint,
+                    operation: "select(log(1.0f + x), x * (1.0f + x * (-0.5f + x * (0.33333334f + x * (-0.25f + x * (0.2f + x * (-0.16666667f + x * (0.14285715f - 0.125f * x))))))), fabs(x) < 0.15f)",
+                    metalType: metalType
+                )
             } else {
-                source += generateUnaryKernel(entryPoint: entryPoint, operation: "\(metalType)(log(1.0f + float(x)))", metalType: metalType)
+                source += generateUnaryKernel(
+                    entryPoint: entryPoint,
+                    operation: "\(metalType)(select(log(1.0f + float(x)), float(x) * (1.0f + float(x) * (-0.5f + float(x) * (0.33333334f + float(x) * (-0.25f + float(x) * (0.2f + float(x) * (-0.16666667f + float(x) * (0.14285715f - 0.125f * float(x)))))))), fabs(float(x)) < 0.15f))",
+                    metalType: metalType
+                )
             }
         case .isFinite:
             // Float input, i1 (bool) output.
@@ -1035,6 +1078,24 @@ public final class CodeGenerator: @unchecked Sendable {
                 mantissaBits: attributes.mantissaBits ?? 23,
                 metalType: metalType
             )
+
+        case .optimizationBarrier:
+            // Fallback copy when a barrier's pass-through operand is a constant
+            // (non-constant barriers are zero-copy views in tryGenerateViewOperation).
+            let passIdx = attributes.axis ?? 0
+            let outIdx = max(inputShapes.count, passIdx + 1)
+            let cntIdx = outIdx + 1
+            source += """
+            kernel void \(entryPoint)(
+                device const \(metalType)* input [[buffer(\(passIdx))]],
+                device \(metalType)* output [[buffer(\(outIdx))]],
+                constant uint& count [[buffer(\(cntIdx))]],
+                uint tid [[thread_position_in_grid]])
+            {
+                if (tid >= count) return;
+                output[tid] = input[tid];
+            }
+            """
 
         default:
             // Fallback to copy kernel for unsupported ops
@@ -1573,7 +1634,7 @@ public final class CodeGenerator: @unchecked Sendable {
                     gridDimIdx += 1
                 }
             }
-            let idxExpr = idxTerms.joined(separator: " + ")
+            let idxExpr = idxTerms.isEmpty ? "0" : idxTerms.joined(separator: " + ")
             // StableHLO clamps each start index to [0, dim - slice_size], so a
             // negative or too-large start still reads a whole in-bounds slice.
             let sliceSize = mappedDim < dimNumbers.sliceSizes.count ? dimNumbers.sliceSizes[mappedDim] : 1
@@ -4841,7 +4902,7 @@ public final class CodeGenerator: @unchecked Sendable {
             // loss-neutral on nanoGPT, faster than plain op.run). Disable with
             // METALHLO_COOP_GEMM=0; METALHLO_EXACT_FP32=1 also disables it
             // (it is a reduced-precision path).
-            let coopExactFp32 = ProcessInfo.processInfo.environment["METALHLO_EXACT_FP32"] == "1"
+            let coopExactFp32 = attributes.exactFp32 || ProcessInfo.processInfo.environment["METALHLO_EXACT_FP32"] == "1"
 
             // Low-level NAX GEMM (MLX gemm_loop). Default-on for aligned fp32
             // GEMMs (both 2D and batched) on Apple9+/Metal 4 devices where K is
@@ -4911,7 +4972,8 @@ public final class CodeGenerator: @unchecked Sendable {
                     outputElementType: elementType,
                     transA: transA,
                     transB: transB,
-                    tileSize: chosenTile
+                    tileSize: chosenTile,
+                    exactFp32: attributes.exactFp32
                 )
             }
             // The simdgroup_matrix kernel uses a 32×32 output tile (4 simdgroups,
@@ -5480,7 +5542,8 @@ public final class CodeGenerator: @unchecked Sendable {
         outputElementType: ElementType,
         transA: Bool = false,
         transB: Bool = false,
-        tileSize: Int = 128
+        tileSize: Int = 128,
+        exactFp32: Bool = false
     ) -> (String, String, TuningConfig?) {
         // Tile size: BM == BN. Defaults to 128 (8 simdgroups, 256 threads).
         // A 64-tile variant (4 simdgroups, 128 threads) is used for shapes
@@ -5551,8 +5614,8 @@ public final class CodeGenerator: @unchecked Sendable {
         // mantissa is already ≤10 bits so relaxed has no effect; keep it off.
         // Escape hatch: METALHLO_EXACT_FP32=1 forces bit-exact fp32 (rel err
         // ~1e-6 instead of tf32's ~1e-3) at the throughput cost.
-        let exactFp32 = ProcessInfo.processInfo.environment["METALHLO_EXACT_FP32"] == "1"
-        let relaxedPrecision = (inputElementType == .float32) && !exactFp32
+        let exactFp32Flag = exactFp32 || ProcessInfo.processInfo.environment["METALHLO_EXACT_FP32"] == "1"
+        let relaxedPrecision = (inputElementType == .float32) && !exactFp32Flag
         let relaxedPrecisionFlag = relaxedPrecision ? "true" : "false"
 
         let source = """
@@ -8187,15 +8250,41 @@ public final class CodeGenerator: @unchecked Sendable {
         let inputCount = max(inputShapes.count, maxExternal + 1, 1)
         let metalType = metalTypeName(for: elementType)
         // Per-thread temporaries' type. Normally the chain's output type, but a
-        // BOOLEAN-result chain must compute in float: such chains mix integer
-        // index math with a boolean result — e.g. the causal-mask tril:
-        // iota → add → compare(GE) → select : i1. With `bool` temps the integer
-        // `add` is truncated to 0/1 and corrupts the mask (the compare/select
-        // already emit float 1.0/0.0). Float keeps that arithmetic exact
-        // (values ≪ 2^24); the final store narrows back to the bool output.
-        // Do NOT widen integer chains to float — they may use integer
-        // divide/modulo (index unflattening), whose semantics differ in float.
-        let computeType = (metalType == "bool") ? "float" : metalType
+        // BOOLEAN-result chain (e.g. compare/select) must compute in the
+        // operands' actual numeric type rather than `bool`. Using `float` for
+        // `int64`/`uint64` inputs (like `scan(w) <= target` in SAMPLE_TOKENS)
+        // truncates 64-bit integers to 24-bit float mantissas! Pick the widest
+        // non-bool external input type when all non-bool inputs are integers.
+        let computeType: String
+        if metalType == "bool" {
+            let nonBoolTypes = inputElementTypes.filter { $0 != .int1 }
+            if !nonBoolTypes.isEmpty && nonBoolTypes.allSatisfy({ !isFloatType($0) }) {
+                if nonBoolTypes.contains(.int64) { computeType = "long" }
+                else if nonBoolTypes.contains(.uint64) { computeType = "ulong" }
+                else if nonBoolTypes.contains(.int32) { computeType = "int" }
+                else if nonBoolTypes.contains(.uint32) { computeType = "uint" }
+                else { computeType = "int" }
+            } else {
+                computeType = "float"
+            }
+        } else {
+            computeType = metalType
+        }
+        // Tag pure arithmetic chains (no divides or transcendentals) so
+        // MetalHLOCompiler disables fastMath FP reassociation with zero
+        // bandwidth penalty (preserves bit-exact mul-mul order in NVFP4).
+        let exactArithmeticTag: String = {
+            let hasInexactOp = chain.ops.contains { op in
+                switch op.kind {
+                case .divide, .remainder, .power, .exponential, .log, .sqrt, .rsqrt,
+                     .tanh, .logistic, .sine, .cosine, .tan, .expm1, .log1p, .cbrt, .atan2:
+                    return true
+                default:
+                    return false
+                }
+            }
+            return hasInexactOp ? "" : "// METALHLO_EXACT_ARITHMETIC\n"
+        }()
 
         // Per-external buffer element type. The chain computes in `metalType`
         // (the root's type — float for the usual case), but an external may be
@@ -8245,22 +8334,13 @@ public final class CodeGenerator: @unchecked Sendable {
                 || (slot < inputElementTypes.count && inputElementTypes[slot] == .int1) {
                 return "bool"
             }
-            // A recorded non-float (integer) type: read at its true width so
-            // the load converts to the chain's float type instead of
-            // reinterpreting raw bytes. Float / unknown → chain compute type.
+            // Any recorded external element type: read at its true Metal type so
+            // mixed-type chains (e.g. f32 compare feeding i32/i64 select, or i64
+            // compare feeding i32 select) never reinterpret raw float bits as
+            // integers or truncate 64-bit values.
             if slot < inputElementTypes.count {
-                let et = inputElementTypes[slot]
-                if !isFloatType(et) {
-                    return metalTypeName(for: et)
-                }
+                return metalTypeName(for: inputElementTypes[slot])
             }
-            // Non-predicate float (or unknown) externals are read at the chain's
-            // *compute* type, not the output type. When the chain root is a
-            // compare its output `metalType` is `bool`, but its float data
-            // inputs (the compare operands, select branches, …) must be read as
-            // `float` — reading them as `bool` reinterprets every nonzero value
-            // as 1.0 and collapses the comparison (e.g. `8.0 <= 5.0` becomes
-            // `true <= true`). computeType is `float` exactly in that case.
             return computeType
         }
 
@@ -8286,7 +8366,7 @@ public final class CodeGenerator: @unchecked Sendable {
             inputParams: inputParams,
             outputBufferIndex: outputBufferIndex
         ) {
-            return (vecSource, "kernel_elementwise_chain", TuningConfig(elementsPerThread: 4))
+            return (exactArithmeticTag + vecSource, "kernel_elementwise_chain", TuningConfig(elementsPerThread: 4))
         }
 
         func externalRef(_ slot: Int) -> String {
@@ -8352,8 +8432,11 @@ public final class CodeGenerator: @unchecked Sendable {
             preamble += "    uint t\(i)_rem = tid;\n"
             for d in 0..<opOutShape.count {
                 let s = outStrides[d]
-                if s == 1 {
+                if opOutShape[d] == 1 {
+                    preamble += "    uint t\(i)_c\(d) = 0u;\n"
+                } else if s == 1 {
                     preamble += "    uint t\(i)_c\(d) = t\(i)_rem;\n"
+                    preamble += "    t\(i)_rem = 0u;\n"
                 } else if s > 0 && (s & (s - 1)) == 0 {
                     let shift = s.trailingZeroBitCount
                     preamble += "    uint t\(i)_c\(d) = t\(i)_rem >> \(shift)u;\n"
@@ -8380,7 +8463,7 @@ public final class CodeGenerator: @unchecked Sendable {
             }
             var terms: [String] = []
             for d in 0..<inShape.count {
-                if op.kind == .broadcastInDim && inShape[d] == 1 {
+                if inShape[d] == 1 {
                     continue
                 }
                 let sourceOutDim = sourceDim[d]
@@ -8395,16 +8478,26 @@ public final class CodeGenerator: @unchecked Sendable {
             computedIdxFor[i] = "t\(i)_idx"
         }
 
-        // Build per-op expressions referring to temps `v0…v_{n-1}`. Each
-        // op emits `metalType vK = <expr>;`. Unary "shape" ops (reshape)
-        // emit `vK = operand;` — the codegen-level identity. Transpose
-        // and non-scalar broadcast load via the precomputed index.
+        // Build per-op expressions referring to temps `v0…v_{n-1}`. Track each
+        // temporary's actual Metal type so mixed-type compare/select/broadcast
+        // chains (e.g., f32 broadcast -> f32 compare -> i32 select, or i64
+        // compare -> i32 select) keep every intermediate at its exact type
+        // instead of coercing through the chain output type.
+        var tempTypes: [String] = []
+        func sourceMetalType(_ src: FusedElementwiseChain.OperandSource) -> String {
+            switch src {
+            case .external(let slot): return slotMetalType(slot)
+            case .prior(let idx):     return idx < tempTypes.count ? tempTypes[idx] : computeType
+            }
+        }
         var body = ""
         for (i, op) in chain.ops.enumerated() {
             if (op.kind == .transpose || op.kind == .broadcastInDim),
                let idx = computedIdxFor[i],
                case .external(let slot) = op.operands.first {
-                body += "    \(computeType) v\(i) = input\(slot)[\(idx)];\n"
+                let vType = slotMetalType(slot)
+                tempTypes.append(vType)
+                body += "    \(vType) v\(i) = input\(slot)[\(idx)];\n"
                 continue
             }
             func operandExpr(_ src: FusedElementwiseChain.OperandSource) -> String {
@@ -8414,15 +8507,50 @@ public final class CodeGenerator: @unchecked Sendable {
                 }
             }
             let operands = op.operands.map(operandExpr)
-            let expr = elementwiseChainExpr(kind: op.kind, operands: operands, metalType: computeType, comparison: op.comparison)
+            if op.kind == .compare {
+                let lhs = operands.first ?? "0"
+                let rhs = operands.count > 1 ? operands[1] : "0"
+                let cmpOp: String
+                switch op.comparison?.uppercased() {
+                case "EQ": cmpOp = "=="
+                case "NE": cmpOp = "!="
+                case "LT": cmpOp = "<"
+                case "LE": cmpOp = "<="
+                case "GT": cmpOp = ">"
+                case "GE": cmpOp = ">="
+                default:   cmpOp = "=="
+                }
+                tempTypes.append("bool")
+                body += "    bool v\(i) = (\(lhs) \(cmpOp) \(rhs));\n"
+                continue
+            }
+            if op.kind == .select {
+                let pred = operands.first ?? "false"
+                let onTrue = operands.count > 1 ? operands[1] : "0"
+                let onFalse = operands.count > 2 ? operands[2] : "0"
+                let predType = op.operands.first.map(sourceMetalType) ?? "bool"
+                let branchType = op.operands.count > 1 ? sourceMetalType(op.operands[1]) : computeType
+                let predCond = (predType == "bool") ? pred : "(\(pred) != 0)"
+                tempTypes.append(branchType)
+                body += "    \(branchType) v\(i) = (\(predCond) ? \(onTrue) : \(onFalse));\n"
+                continue
+            }
+            let vType: String
+            if op.kind == .clamp {
+                vType = op.operands.count > 1 ? sourceMetalType(op.operands[1]) : computeType
+            } else {
+                vType = op.operands.first.map(sourceMetalType) ?? computeType
+            }
+            tempTypes.append(vType)
+            let expr = elementwiseChainExpr(kind: op.kind, operands: operands, metalType: vType, comparison: op.comparison)
             // Explicit conversion: Metal math on bfloat/half returns float, and
             // bfloat has no implicit conversion from float.
-            body += "    \(computeType) v\(i) = \(computeType)(\(expr));\n"
+            body += "    \(vType) v\(i) = \(vType)(\(expr));\n"
         }
         let resultExpr: String = chain.ops.isEmpty ? externalRef(0) : "v\(chain.ops.count - 1)"
 
         let source = """
-        #include <metal_stdlib>
+        \(exactArithmeticTag)#include <metal_stdlib>
         using namespace metal;
 
         kernel void kernel_elementwise_chain(
@@ -8432,7 +8560,7 @@ public final class CodeGenerator: @unchecked Sendable {
             uint tid [[thread_position_in_grid]])
         {
             if (tid >= count) return;
-        \(preamble)\(body)    output[tid] = \(resultExpr);
+        \(preamble)\(body)    output[tid] = \(metalType)(\(resultExpr));
         }
         """
 
@@ -8767,8 +8895,8 @@ public final class CodeGenerator: @unchecked Sendable {
         case .floor:     return "floor(\(lhs))"
         case .ceil:      return "ceil(\(lhs))"
         case .tan:       return "tan(\(lhs))"
-        case .expm1:     return "(exp(\(lhs)) - 1.0f)"
-        case .log1p:     return "log(1.0f + \(lhs))"
+        case .expm1:     return "select((exp(\(lhs)) - 1.0f), ((\(lhs)) * (1.0f + (\(lhs)) * (0.5f + (\(lhs)) * (0.16666667f + (\(lhs)) * (0.041666668f + (\(lhs)) * (0.008333334f + (\(lhs)) * 0.0013888889f)))))), fabs(\(lhs)) < 0.25f)"
+        case .log1p:     return "select(log(1.0f + (\(lhs))), ((\(lhs)) * (1.0f + (\(lhs)) * (-0.5f + (\(lhs)) * (0.33333334f + (\(lhs)) * (-0.25f + (\(lhs)) * (0.2f + (\(lhs)) * (-0.16666667f + (\(lhs)) * (0.14285715f - 0.125f * (\(lhs))))))))), fabs(\(lhs)) < 0.15f)"
         case .cbrt:      return "(sign(\(lhs)) * pow(abs(\(lhs)), 0.333333333333f))"
         case .sign:      return "sign(\(lhs))"
         case .roundNearestEven: return "rint(\(lhs))"
@@ -10235,7 +10363,7 @@ public final class CodeGenerator: @unchecked Sendable {
                  .bitcastConvert,
                  .clz,
                  // Shape/indexing operations
-                 .reshape, .transpose, .broadcastInDim,
+                 .reshape, .transpose, .broadcastInDim, .optimizationBarrier,
                  .reverse, .pad, .concatenate, .iota,
                  .convolution, .reduceWindow, .selectAndScatter, .fft:
                 // Calculate total elements from output shape

@@ -93,6 +93,26 @@ public enum NarrowFloatLegalization {
                 out.append(contentsOf: b.finish(as: op.result))
             } else if op.kind == .bitcastConvert, let operandType, isNarrow(operandType.elementType) {
                 throw CompilationError.unsupportedOperation("bitcast_convert from \(operandType.elementType.rawValue)")
+            } else if (op.kind == .dot || op.kind == .dotGeneral),
+                      op.operands.contains(where: { types[$0].map({ isNarrow($0.elementType) }) ?? false }),
+                      !isNarrow(result), result != .float32 {
+                // Narrow operands widen to f32; keep the dot in f32 (so matmul
+                // kernels don't misinterpret f32 inputs as bf16/f16) and convert
+                // the product to the declared result dtype.
+                let dotResult = "\(op.result)_nf_dot"
+                let f32Type = TensorType(shape: op.resultType.shape, elementType: .float32)
+                var dotAttrs = op.attributes
+                dotAttrs.inputElementTypes = dotAttrs.inputElementTypes?.map { isNarrow($0) ? .float32 : $0 }
+                out.append(HLOOperation(
+                    result: dotResult, kind: op.kind, operands: op.operands,
+                    resultType: f32Type, attributes: dotAttrs, resultCount: op.resultCount
+                ))
+                var convAttrs = HLOAttributes()
+                convAttrs.inputElementTypes = [.float32]
+                out.append(HLOOperation(
+                    result: op.result, kind: .convert, operands: [dotResult],
+                    resultType: op.resultType, attributes: convAttrs
+                ))
             } else {
                 var regionsChanged: HLOAttributes? = nil
                 if let w = op.attributes.whileRegions {

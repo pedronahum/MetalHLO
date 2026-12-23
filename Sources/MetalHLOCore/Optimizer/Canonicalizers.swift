@@ -524,6 +524,11 @@ public final class CommonSubexpressionEliminationPass: OptimizationPass, @unchec
         var signatures: [String: TensorID] = [:]
 
         for (index, op) in operations.enumerated() {
+            // Never deduplicate or collapse optimization_barrier ops: they exist
+            // specifically to separate recomputed subgraphs from forward ops.
+            if op.kind == .optimizationBarrier {
+                continue
+            }
             let sig = computeSignature(op)
 
             if let existing = signatures[sig] {

@@ -282,6 +282,10 @@ final class PJRTExecutableImpl: @unchecked Sendable {
     /// The original MLIR source, kept for serialization.
     let mlirSource: String
 
+    /// Optimization level and device policy used to compile this executable (preserved in v2 serialization).
+    let optimizationLevel: OptimizationLevel
+    let devicePolicy: DevicePolicy
+
     /// Output element types (stable C array — pointer survives scope).
     let outputTypesBuffer: UnsafeMutableBufferPointer<PJRT_Buffer_Type>
 
@@ -310,10 +314,18 @@ final class PJRTExecutableImpl: @unchecked Sendable {
     /// Cached fingerprint C string (lazily computed, freed in deinit).
     private var cachedFingerprint: UnsafeMutablePointer<CChar>?
 
-    init(name: String, mlirSource: String, executable: Executable) {
+    init(
+        name: String,
+        mlirSource: String,
+        executable: Executable,
+        optimizationLevel: OptimizationLevel = .O2,
+        devicePolicy: DevicePolicy = .auto
+    ) {
         self.name = name
         self.cName = strdup(name)!
         self.mlirSource = mlirSource
+        self.optimizationLevel = optimizationLevel
+        self.devicePolicy = devicePolicy
         self.numOutputs = executable.outputCount
         self.cOutputMemoryKind = strdup("device")!
 
@@ -379,10 +391,24 @@ final class PJRTExecutableImpl: @unchecked Sendable {
         defer { lock.unlock() }
         if let cached = serializedCache { return cached }
 
-        // Serialize as: [format_version: UInt32][mlir_len: UInt64][mlir_bytes...]
+        // Serialize as v2:
+        //   [version: UInt32 = 2][optLevel: UInt8][policyCode: UInt8][reserved: UInt16 = 0][mlir_len: UInt64][mlir_bytes...]
         var data = Data()
-        var version: UInt32 = 1
+        var version: UInt32 = 2
         data.append(Data(bytes: &version, count: 4))
+        var optByte = UInt8(optimizationLevel.rawValue)
+        var policyByte: UInt8
+        switch devicePolicy {
+        case .gpuOnly:   policyByte = 0
+        case .aneOnly:   policyByte = 1
+        case .auto:      policyByte = 2
+        case .preferANE: policyByte = 3
+        case .preferGPU: policyByte = 4
+        }
+        var reserved: UInt16 = 0
+        data.append(Data(bytes: &optByte, count: 1))
+        data.append(Data(bytes: &policyByte, count: 1))
+        data.append(Data(bytes: &reserved, count: 2))
 
         let mlirData = mlirSource.data(using: .utf8)!
         var mlirLen = UInt64(mlirData.count)
@@ -440,6 +466,141 @@ final class PJRTLoadedExecutableImpl: @unchecked Sendable {
         deleted = true
         lock.unlock()
     }
+}
+
+/// Decoded fields from `xla.CompileOptionsProto` passed in `PJRT_Client_Compile_Args.compile_options`.
+private struct ParsedPJRTCompileOptions {
+    var optimizationLevel: OptimizationLevel? = nil
+    var devicePolicy: DevicePolicy? = nil
+    var disabledPasses: Set<String> = []
+}
+
+/// Minimal wire-format reader for `xla.CompileOptionsProto`:
+///   field 3 (LEN): ExecutableBuildOptionsProto { field 24 (VARINT): EffortLevel (9=O0, 19=O1, 29=O2, 39=O3) }
+///   field 7 (LEN): map entry { field 1: key string, field 2: OptionOverrideProto { field 1: string_field } }
+private func parsePJRTCompileOptions(_ bytes: UnsafeRawBufferPointer) -> ParsedPJRTCompileOptions {
+    var out = ParsedPJRTCompileOptions()
+
+    func readVarint(_ buf: UnsafeRawBufferPointer, _ pos: inout Int) -> UInt64? {
+        var result: UInt64 = 0
+        var shift: UInt64 = 0
+        while pos < buf.count && shift < 64 {
+            let b = buf[pos]; pos += 1
+            result |= UInt64(b & 0x7F) << shift
+            if (b & 0x80) == 0 { return result }
+            shift += 7
+        }
+        return nil
+    }
+
+    func skipField(_ buf: UnsafeRawBufferPointer, _ pos: inout Int, wireType: UInt64) -> Bool {
+        switch wireType {
+        case 0: return readVarint(buf, &pos) != nil
+        case 1: guard pos + 8 <= buf.count else { return false }; pos += 8; return true
+        case 2:
+            guard let len = readVarint(buf, &pos), Int(len) <= buf.count - pos else { return false }
+            pos += Int(len); return true
+        case 5: guard pos + 4 <= buf.count else { return false }; pos += 4; return true
+        default: return false
+        }
+    }
+
+    func sliceSubmessage(_ buf: UnsafeRawBufferPointer, _ pos: inout Int) -> UnsafeRawBufferPointer? {
+        guard let len = readVarint(buf, &pos), len <= UInt64(buf.count - pos) else { return nil }
+        let start = pos
+        pos += Int(len)
+        return UnsafeRawBufferPointer(rebasing: buf[start..<pos])
+    }
+
+    func parseDevicePolicyString(_ s: String) -> DevicePolicy? {
+        switch s.lowercased() {
+        case "gpu_only", "gpuonly": return .gpuOnly
+        case "ane_only", "aneonly": return .aneOnly
+        case "auto": return .auto
+        case "prefer_ane", "preferane": return .preferANE
+        case "prefer_gpu", "prefergpu": return .preferGPU
+        default: return nil
+        }
+    }
+
+    var pos = 0
+    while pos < bytes.count {
+        guard let tag = readVarint(bytes, &pos) else { break }
+        let fieldNum = tag >> 3
+        let wireType = tag & 7
+        if fieldNum == 3 && wireType == 2 {
+            guard let sub = sliceSubmessage(bytes, &pos) else { break }
+            var sp = 0
+            while sp < sub.count {
+                guard let stag = readVarint(sub, &sp) else { break }
+                let sfn = stag >> 3
+                let swt = stag & 7
+                if sfn == 24 && swt == 0 {
+                    guard let v = readVarint(sub, &sp) else { break }
+                    switch v {
+                    case 9:  out.optimizationLevel = .O0
+                    case 19: out.optimizationLevel = .O1
+                    case 29: out.optimizationLevel = .O2
+                    case 39: out.optimizationLevel = .O3
+                    default: break
+                    }
+                } else if !skipField(sub, &sp, wireType: swt) {
+                    break
+                }
+            }
+        } else if fieldNum == 7 && wireType == 2 {
+            guard let entry = sliceSubmessage(bytes, &pos) else { break }
+            var key: String? = nil
+            var textVal: String? = nil
+            var ep = 0
+            while ep < entry.count {
+                guard let etag = readVarint(entry, &ep) else { break }
+                let efn = etag >> 3
+                let ewt = etag & 7
+                if efn == 1 && ewt == 2 {
+                    guard let kb = sliceSubmessage(entry, &ep) else { break }
+                    key = String(decoding: kb, as: UTF8.self)
+                } else if efn == 2 && ewt == 2 {
+                    guard let valMsg = sliceSubmessage(entry, &ep) else { break }
+                    var vp = 0
+                    while vp < valMsg.count {
+                        guard let vtag = readVarint(valMsg, &vp) else { break }
+                        let vfn = vtag >> 3
+                        let vwt = vtag & 7
+                        if vfn == 1 && vwt == 2 {
+                            guard let tb = sliceSubmessage(valMsg, &vp) else { break }
+                            textVal = String(decoding: tb, as: UTF8.self)
+                        } else if !skipField(valMsg, &vp, wireType: vwt) {
+                            break
+                        }
+                    }
+                } else if !skipField(entry, &ep, wireType: ewt) {
+                    break
+                }
+            }
+            if let k = key?.lowercased(), let v = textVal {
+                switch k {
+                case "metalhlo_opt_level":
+                    switch v.uppercased() {
+                    case "O0": out.optimizationLevel = .O0
+                    case "O1": out.optimizationLevel = .O1
+                    case "O2": out.optimizationLevel = .O2
+                    case "O3": out.optimizationLevel = .O3
+                    default: break
+                    }
+                case "metalhlo_device_policy":
+                    if let p = parseDevicePolicyString(v) { out.devicePolicy = p }
+                case "metalhlo_disabled_passes":
+                    out.disabledPasses.formUnion(v.split(separator: ",").map(String.init))
+                default:
+                    break
+                }
+            }
+        } else if !skipField(bytes, &pos, wireType: wireType) {
+            break
+        }
+    }
+    return out
 }
 
 // MARK: - Device Policy Resolution
@@ -1828,32 +1989,54 @@ func pjrt_client_compile(
             print("[MetalHLO] Compiling \(mlirLines) lines, needsMPSGraph=\(needsMPSGraph)")
         }
 
+        // Parse CompileOptionsProto (optimization_level O0-O3, env_option_overrides).
+        let protoOpts: ParsedPJRTCompileOptions
+        if let optPtr = args.pointee.compile_options, args.pointee.compile_options_size > 0 {
+            let optBuf = UnsafeRawBufferPointer(start: optPtr, count: args.pointee.compile_options_size)
+            protoOpts = parsePJRTCompileOptions(optBuf)
+        } else {
+            protoOpts = ParsedPJRTCompileOptions()
+        }
+
+        // Priority: explicit env var > CompileOptionsProto > default (.O2 / .auto).
+        let optLevel: OptimizationLevel
+        if let envOpt = ProcessInfo.processInfo.environment["METALHLO_OPT_LEVEL"] {
+            switch envOpt.uppercased() {
+            case "O0": optLevel = .O0
+            case "O1": optLevel = .O1
+            case "O3": optLevel = .O3
+            default: optLevel = .O2
+            }
+        } else if let protoOpt = protoOpts.optimizationLevel {
+            optLevel = protoOpt
+        } else {
+            optLevel = .O2
+        }
+
+        let devicePolicy: DevicePolicy
+        if ProcessInfo.processInfo.environment["METALHLO_DEVICE_POLICY"] != nil {
+            devicePolicy = resolveDevicePolicy()
+        } else if let protoPolicy = protoOpts.devicePolicy {
+            devicePolicy = protoPolicy
+        } else {
+            devicePolicy = resolveDevicePolicy()
+        }
+
         let executable: Executable
         if needsMPSGraph {
             executable = try impl.client.compile(mlirSource)
         } else {
-            let optLevel: OptimizationLevel
-            if let envOpt = ProcessInfo.processInfo.environment["METALHLO_OPT_LEVEL"] {
-                switch envOpt {
-                case "O0": optLevel = .O0
-                case "O1": optLevel = .O1
-                case "O3": optLevel = .O3
-                default: optLevel = .O2
-                }
-            } else {
-                optLevel = .O2
-            }
-            var disabledPasses: Set<String> = []
+            var disabledPasses = protoOpts.disabledPasses
             if let disabledStr = ProcessInfo.processInfo.environment["METALHLO_DISABLED_PASSES"] {
-                disabledPasses = Set(disabledStr.split(separator: ",").map(String.init))
+                disabledPasses.formUnion(disabledStr.split(separator: ",").map(String.init))
             }
             let config = CompilationConfig(
                 optimizationLevel: optLevel,
                 disabledPasses: disabledPasses,
-                devicePolicy: resolveDevicePolicy()
+                devicePolicy: devicePolicy
             )
             if debugCompile {
-                print("[MetalHLO] Using \(optLevel) path, devicePolicy=\(resolveDevicePolicy())")
+                print("[MetalHLO] Using \(optLevel) path, devicePolicy=\(devicePolicy)")
             }
             executable = try impl.client.compile(mlirSource, config: config)
         }
@@ -1869,7 +2052,9 @@ func pjrt_client_compile(
         let meta = PJRTExecutableImpl(
             name: "metalhlo_program",
             mlirSource: mlirSource,
-            executable: executable
+            executable: executable,
+            optimizationLevel: optLevel,
+            devicePolicy: devicePolicy
         )
         let loaded = PJRTLoadedExecutableImpl(
             executable: executable,
@@ -2139,6 +2324,11 @@ func pjrt_loaded_executable_execute(
     do {
         let outputs = try loaded.executable.execute(inputs)
         let execEnd = profilePJRT ? CFAbsoluteTimeGetCurrent() : 0
+        let outputBytes = outputs.reduce(0) { $0 + $1.byteCount }
+        loaded.client.recordExecutionPeak(
+            workspaceBytes: loaded.executable.workspacePeakBytes,
+            outputBytes: outputBytes
+        )
 
         // Write output buffers to output_lists[0]
         if let outputLists = args.pointee.output_lists, numDevices > 0,
@@ -2318,22 +2508,48 @@ func pjrt_executable_deserialize_and_load(
 
     let data = Data(bytes: bytes, count: size)
 
-    // Deserialize: [version: UInt32][mlir_len: UInt64][mlir_bytes...]
+    // Deserialize v1: [version=1: UInt32][mlir_len: UInt64][mlir_bytes...]
+    // Deserialize v2: [version=2: UInt32][optLevel: UInt8][policy: UInt8][reserved: UInt16][mlir_len: UInt64][mlir_bytes...]
     guard data.count >= 12 else {
         return makeError(PJRT_Error_Code_INVALID_ARGUMENT, "Serialized data too short")
     }
 
     let version = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self) }
-    guard version == 1 else {
+    let optLevel: OptimizationLevel
+    let devicePolicy: DevicePolicy
+    let headerSize: Int
+    let mlirLen: UInt64
+    if version == 1 {
+        optLevel = .O2
+        devicePolicy = resolveDevicePolicy()
+        headerSize = 12
+        mlirLen = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt64.self) }
+    } else if version == 2 {
+        guard data.count >= 16 else {
+            return makeError(PJRT_Error_Code_INVALID_ARGUMENT, "Serialized v2 data too short")
+        }
+        let optByte = data[4]
+        let policyByte = data[5]
+        optLevel = OptimizationLevel(rawValue: Int(optByte)) ?? .O2
+        switch policyByte {
+        case 0:  devicePolicy = .gpuOnly
+        case 1:  devicePolicy = .aneOnly
+        case 2:  devicePolicy = .auto
+        case 3:  devicePolicy = .preferANE
+        case 4:  devicePolicy = .preferGPU
+        default: devicePolicy = resolveDevicePolicy()
+        }
+        headerSize = 16
+        mlirLen = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt64.self) }
+    } else {
         return makeError(PJRT_Error_Code_INVALID_ARGUMENT, "Unknown serialization version: \(version)")
     }
 
-    let mlirLen = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt64.self) }
-    guard data.count >= 12 + Int(mlirLen) else {
+    guard data.count >= headerSize + Int(mlirLen) else {
         return makeError(PJRT_Error_Code_INVALID_ARGUMENT, "Serialized data truncated")
     }
 
-    let mlirData = data.subdata(in: 12..<(12 + Int(mlirLen)))
+    let mlirData = data.subdata(in: headerSize..<(headerSize + Int(mlirLen)))
     guard let mlirSource = String(data: mlirData, encoding: .utf8) else {
         return makeError(PJRT_Error_Code_INVALID_ARGUMENT, "Invalid MLIR UTF-8")
     }
@@ -2341,15 +2557,17 @@ func pjrt_executable_deserialize_and_load(
     // Re-compile
     do {
         let config = CompilationConfig(
-            optimizationLevel: .O2,
-            devicePolicy: resolveDevicePolicy()
+            optimizationLevel: optLevel,
+            devicePolicy: devicePolicy
         )
         let executable = try impl.client.compile(mlirSource, config: config)
 
         let meta = PJRTExecutableImpl(
             name: "metalhlo_deserialized",
             mlirSource: mlirSource,
-            executable: executable
+            executable: executable,
+            optimizationLevel: optLevel,
+            devicePolicy: devicePolicy
         )
         let loaded = PJRTLoadedExecutableImpl(
             executable: executable,

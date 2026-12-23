@@ -175,6 +175,18 @@ public final class Client: @unchecked Sendable {
         if config.devicePolicy != .gpuOnly {
             return try compileHeterogeneous(mlir, config: config)
         }
+        return try compileGPUOnly(mlir, config: config, allowConvHeterogeneous: true)
+    }
+
+    /// GPU-only compilation with fast-path routing for attention (O3 MPP
+    /// FlashAttention-2 / MPSGraph SDPA) and convolutions (MPP 1×1 / small
+    /// spatial / MPSGraph). `allowConvHeterogeneous` prevents recursing back
+    /// into `compileHeterogeneous` when invoked as its fallback.
+    private func compileGPUOnly(
+        _ mlir: String,
+        config: CompilationConfig,
+        allowConvHeterogeneous: Bool
+    ) throws -> Executable {
 
         // Convolution and scaled-dot-product attention run far faster on Apple's
         // MPSGraph kernels than on the codegen path. Route them to an
@@ -184,6 +196,22 @@ public final class Client: @unchecked Sendable {
         // directly, so a graph whose heterogeneous compile bails out cannot bounce
         // back here and recurse (the bug that stack-overflowed on 4-D attention).
         let env = ProcessInfo.processInfo.environment
+
+        // Control-flow ops (stablehlo.if, stablehlo.case, and data-dependent
+        // stablehlo.while loops that WhileLoopUnroller cannot flatten) have no
+        // runtime control flow in IntegratedExecutor's straight-line dispatch
+        // loop. Route those programs to MPSGraph, which executes native control
+        // flow (while counted while loops still unroll onto the fast path).
+        if mlir.contains("stablehlo.if") || mlir.contains("stablehlo.case") || mlir.contains("stablehlo.while") {
+            if let parsed = try? Parser(source: mlir).parse() {
+                let inlined = FunctionInliner.inline(WhileLoopUnroller.unroll(FunctionInliner.inline(parsed)))
+                if inlined.function.operations.contains(where: {
+                    $0.kind == .ifOp || $0.kind == .caseOp || $0.kind == .whileOp
+                }) {
+                    return try compileMPSGraph(mlir)
+                }
+            }
+        }
 
         // Attention = a (batched) dot_general feeding a softmax. `exponential`
         // identifies the softmax and distinguishes it from FFN activations
@@ -198,39 +226,45 @@ public final class Client: @unchecked Sendable {
             && mlir.contains("stablehlo.dot_general")
             && mlir.contains("stablehlo.exponential")
         if hasAttention {
-            let useO3FlashAttention: Bool = {
-                guard config.optimizationLevel == .O3,
-                      env["METALHLO_ATTN_MPSGRAPH"] != "1",
-                      env["METALHLO_DISABLE_MPP"] != "1",
-                      env["METALHLO_EXACT_FP32"] != "1" else { return false }
-                if #available(macOS 26.0, iOS 26.0, *) {
-                    guard device.supportsFamily(.apple9) else { return false }
-                } else {
-                    return false
-                }
-                guard let parsed = try? Parser(source: mlir).parse() else { return false }
+            // Only route to MPSGraph attention when the graph actually contains a
+            // detected attention pattern AND fits within compileMPSGraph's pattern-
+            // fusion threshold (<= 200 ops). Full training steps / large models that
+            // merely contain dot_general + cross-entropy softmax belong on the
+            // IntegratedExecutor codegen path (O2/O3 fusion, MPP GEMM, StaticMemoryPlanner).
+            if let parsed = try? Parser(source: mlir).parse(),
+               parsed.function.operations.count <= 200 {
                 let fn = parsed.function
                 let analyzer = Analyzer()
                 let analysis = analyzer.analyze(fn)
                 let attnPatterns = analysis.patterns.filter { $0.type == .attention || $0.type == .multiHeadAttention }
-                guard !attnPatterns.isEmpty else { return false }
-                // Only use O3 FlashAttention when every detected attention is 4D fp32 D=64 self-attention
-                // and the graph contains no other non-attention ops that prefer MPSGraph.
-                return attnPatterns.allSatisfy { p in
-                    guard p.metadata.headDim == 64,
-                          p.operationIndices.count >= 3 else { return false }
-                    let qk = fn.operations[p.operationIndices[0]]
-                    let root = fn.operations[p.rootIndex]
-                    return qk.resultType.elementType == .float32
-                        && root.resultType.elementType == .float32
-                        && root.resultType.shape.count == 4
-                        && root.resultType.shape[3] == 64
+                if !attnPatterns.isEmpty {
+                    let useO3FlashAttention: Bool = {
+                        guard config.optimizationLevel == .O3,
+                              env["METALHLO_ATTN_MPSGRAPH"] != "1",
+                              env["METALHLO_DISABLE_MPP"] != "1",
+                              env["METALHLO_EXACT_FP32"] != "1" else { return false }
+                        if #available(macOS 26.0, iOS 26.0, *) {
+                            guard device.supportsFamily(.apple9) else { return false }
+                        } else {
+                            return false
+                        }
+                        return attnPatterns.allSatisfy { p in
+                            guard p.metadata.headDim == 64,
+                                  p.operationIndices.count >= 3 else { return false }
+                            let qk = fn.operations[p.operationIndices[0]]
+                            let root = fn.operations[p.rootIndex]
+                            return qk.resultType.elementType == .float32
+                                && root.resultType.elementType == .float32
+                                && root.resultType.shape.count == 4
+                                && root.resultType.shape[3] == 64
+                        }
+                    }()
+                    if useO3FlashAttention {
+                        return try compileGPUOnlyCodegen(mlir, config: config)
+                    }
+                    return try compile(mlir)
                 }
-            }()
-            if useO3FlashAttention {
-                return try compileGPUOnlyCodegen(mlir, config: config)
             }
-            return try compile(mlir)
         }
 
         // Pointwise 1×1 NHWC stride-1 pad-0 ungrouped fp32 convolutions lower
@@ -255,6 +289,9 @@ public final class Client: @unchecked Sendable {
                 if allCodegenConv {
                     return try compileGPUOnlyCodegen(mlir, config: config)
                 }
+                if !allowConvHeterogeneous {
+                    return try compile(mlir)
+                }
                 // Check if the heterogeneous partitioner actually splits work onto ANE;
                 // if all ops land in a single GPU partition, compile directly to MPSGraph
                 // to skip HeterogeneousExecutor's per-call dictionary & lock overhead.
@@ -262,6 +299,9 @@ public final class Client: @unchecked Sendable {
                 if plan.partitions.count == 1 && plan.partitions[0].device == .gpu {
                     return try compile(mlir)
                 }
+            }
+            if !allowConvHeterogeneous {
+                return try compile(mlir)
             }
             var hetConfig = config
             hetConfig.devicePolicy = .auto
@@ -464,24 +504,23 @@ public final class Client: @unchecked Sendable {
         let unrolled = WhileLoopUnroller.unroll(inlined1)
         let module = FunctionInliner.inline(unrolled)
 
-        // If the entry still carries a `while` (a data-dependent loop the
-        // unroller can't flatten), the heterogeneous executor has no runtime
-        // control flow — route to the gpuOnly path, which compiles such
-        // programs through the MPSGraph backend with native control flow.
-        if module.function.operations.contains(where: { $0.kind == .whileOp }) {
-            var gpuConfig = config
-            gpuConfig.devicePolicy = .gpuOnly
-            return try compileGPUOnlyCodegen(mlir, config: gpuConfig)
+        // If the entry still carries a `while`, `if`, or `case` (control flow
+        // that cannot be flattened into straight-line ops), neither the
+        // heterogeneous executor nor IntegratedExecutor has runtime control
+        // flow — route directly to MPSGraph with native control flow.
+        if module.function.operations.contains(where: {
+            $0.kind == .whileOp || $0.kind == .ifOp || $0.kind == .caseOp
+        }) {
+            return try compileMPSGraph(mlir)
         }
 
         // Analyze whether heterogeneous execution is beneficial
         let analyzer = ANEAnalyzer()
         let analysis = analyzer.analyzeFunction(module.function)
 
-        // If no ops benefit from ANE, fall back to GPU-only codegen. Call
-        // compileGPUOnlyCodegen (not compile) so the conv/attention routing does
-        // not re-fire and bounce back into this method — that recursion is what
-        // stack-overflowed on 4-D attention, whose matmuls aren't ANE-recommended.
+        // If no ops benefit from ANE, fall back to GPU-only codegen (which runs
+        // MetalHLO's full O2/O3 custom Metal & Metal 4 MPP pipeline + StaticMemoryPlanner,
+        // without routing interior-padded convs/pooling to MPSGraph).
         if analysis.aneRecommendedOps.isEmpty && config.devicePolicy != .aneOnly {
             var gpuConfig = config
             gpuConfig.devicePolicy = .gpuOnly
@@ -609,6 +648,23 @@ public final class Client: @unchecked Sendable {
     ) throws -> Buffer {
         let coreElementType = elementType.toCoreType()
         let storage = try executor.createBufferStorage(bytes: data, shape: shape, elementType: coreElementType)
+        return Buffer(storage: storage)
+    }
+
+    /// Creates a buffer directly from a raw pointer without an intermediate `Data` copy.
+    public func createBuffer(
+        rawPointer: UnsafeRawPointer,
+        byteCount: Int,
+        shape: [Int],
+        elementType: ElementType
+    ) throws -> Buffer {
+        let coreElementType = elementType.toCoreType()
+        let storage = try executor.createBufferStorage(
+            rawPointer: rawPointer,
+            byteCount: byteCount,
+            shape: shape,
+            elementType: coreElementType
+        )
         return Buffer(storage: storage)
     }
 

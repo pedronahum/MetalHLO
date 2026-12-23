@@ -225,10 +225,17 @@ public final class Lexer {
                 let value = Double(text) ?? 0.0
                 return makeToken(.float(value), text: text, location: startLocation)
             } else {
-                // Parse hex integer
+                // Parse hex integer (support full 64-bit unsigned hex patterns too)
                 let hexValue = text.dropFirst(text.hasPrefix("-") ? 3 : 2)  // Remove "-0x" or "0x"
-                let value = Int64(hexValue, radix: 16) ?? 0
-                let signedValue = text.hasPrefix("-") ? -value : value
+                let value: Int64
+                if let signed = Int64(hexValue, radix: 16) {
+                    value = signed
+                } else if let unsigned = UInt64(hexValue, radix: 16) {
+                    value = Int64(bitPattern: unsigned)
+                } else {
+                    value = 0
+                }
+                let signedValue = text.hasPrefix("-") ? (0 &- value) : value
                 return makeToken(.integer(signedValue), text: text, location: startLocation)
             }
         }

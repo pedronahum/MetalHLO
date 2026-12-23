@@ -182,6 +182,22 @@ public final class MetalExecutor: @unchecked Sendable {
         )
     }
 
+    /// Creates a buffer storage directly from a raw pointer without an intermediate `Data` copy.
+    public func createBufferStorage(
+        rawPointer: UnsafeRawPointer,
+        byteCount: Int,
+        shape: [Int],
+        elementType: ElementType
+    ) throws -> BufferStorage {
+        try BufferStorage(
+            rawPointer: rawPointer,
+            byteCount: byteCount,
+            shape: shape,
+            elementType: elementType,
+            device: device
+        )
+    }
+
     /// Creates an uninitialized buffer storage.
     public func createBufferStorage(
         shape: [Int],

@@ -260,6 +260,33 @@ public final class BufferStorage: @unchecked Sendable {
         }
     }
 
+    /// Creates storage directly from a raw host pointer, avoiding an intermediate
+    /// `Data` copy for large tensors (>= `LargeTensorStorage.threshold`).
+    public init(
+        rawPointer: UnsafeRawPointer,
+        byteCount: Int,
+        shape: [Int],
+        elementType: ElementType,
+        device: MTLDevice
+    ) throws {
+        self.shape = shape
+        self.elementType = elementType
+        self.device = device
+
+        if byteCount >= LargeTensorStorage.threshold {
+            if let largeTensor = try? LargeTensorStorage(device: device, shape: shape, elementType: elementType) {
+                largeTensor.withUnsafeMutableBytes { dst in
+                    if let base = dst.baseAddress, byteCount > 0 {
+                        base.copyMemory(from: rawPointer, byteCount: min(byteCount, dst.count))
+                    }
+                }
+                self.storage = .largeTensor(largeTensor)
+                return
+            }
+        }
+        self.storage = .data(Data(bytes: rawPointer, count: byteCount))
+    }
+
     /// Creates uninitialized storage.
     public init(
         shape: [Int],
@@ -479,6 +506,38 @@ public final class BufferStorage: @unchecked Sendable {
     public func toBoolArray() throws -> [Bool] {
         let bytes: [UInt8] = try toArray(as: UInt8.self)
         return bytes.map { $0 != 0 }
+    }
+
+    /// Copies buffer contents directly into `dst` without allocating an intermediate `Data`.
+    public func copyBytes(to dst: UnsafeMutableRawPointer, maxByteCount: Int) throws -> Int {
+        switch storage {
+        case .data(let data):
+            let n = min(data.count, maxByteCount)
+            if n > 0 {
+                data.withUnsafeBytes { src in
+                    if let base = src.baseAddress {
+                        dst.copyMemory(from: base, byteCount: n)
+                    }
+                }
+            }
+            return n
+        case .largeTensor(let largeTensor):
+            let n = min(largeTensor.byteCount, maxByteCount)
+            if n > 0 {
+                largeTensor.withUnsafeBytes { src in
+                    if let base = src.baseAddress {
+                        dst.copyMemory(from: base, byteCount: n)
+                    }
+                }
+            }
+            return n
+        case .mpsNDArray(let ndarray):
+            let n = min((elementType == .int1 ? count : count * elementType.byteSize), maxByteCount)
+            if n > 0 {
+                ndarray.readBytes(dst, strideBytes: nil)
+            }
+            return n
+        }
     }
 
     /// Returns the raw data.

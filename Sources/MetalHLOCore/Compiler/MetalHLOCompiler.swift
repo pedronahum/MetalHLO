@@ -403,10 +403,15 @@ public final class MetalHLOCompiler: @unchecked Sendable {
     private func compileKernel(_ spec: KernelSpec) throws -> MTLComputePipelineState {
         let isSteel = spec.metalSource.contains("Faithful port of mlx::steel::BlockMMA")
         let isNAX = spec.metalSource.contains("NAX_GEMM_KERNEL")
+        // Pure arithmetic fused elementwise chains without transcendentals or
+        // divides are memory-bandwidth bound; disabling fastMath prevents FP
+        // reassociation (e.g. `(val * groupScale) * tableScale` in NVFP4
+        // dequantization) with zero throughput impact.
+        let isExactArithmeticChain = spec.metalSource.contains("METALHLO_EXACT_ARITHMETIC")
         // MLX compiles NAX cooperative-tensor GEMMs with -fno-fast-math; match
         // that default (allow opt-in with METALHLO_NAX_FASTMATH=1).
         let naxFastMath = ProcessInfo.processInfo.environment["METALHLO_NAX_FASTMATH"] == "1"
-        let fastMath = isNAX ? naxFastMath : (config.codeGeneratorConfig.fastMath || isSteel)
+        let fastMath = isNAX ? naxFastMath : (isExactArithmeticChain ? false : (config.codeGeneratorConfig.fastMath || isSteel))
         let useMetal4 = spec.metalSource.contains("<MetalPerformancePrimitives/") || isSteel || isNAX
         let pipelineKey = "\(spec.entryPoint)\0\(fastMath)\0\(useMetal4)\0\(spec.sharedMemorySize > 0)\0\(spec.metalSource)"
 
@@ -626,13 +631,14 @@ public final class MetalHLOCompiler: @unchecked Sendable {
             return result
 
         case .hexBytes(let hexStr):
-            // Hex-encoded raw bytes - decode directly
+            // Hex-encoded raw bytes - decode directly (strip optional "0x" prefix)
+            let hex = hexStr.hasPrefix("0x") ? String(hexStr.dropFirst(2)) : hexStr
             var result = [UInt8]()
             result.reserveCapacity(elementCount * elementSize)
-            var index = hexStr.startIndex
-            while index < hexStr.endIndex {
-                let nextIndex = hexStr.index(index, offsetBy: 2, limitedBy: hexStr.endIndex) ?? hexStr.endIndex
-                if let byte = UInt8(hexStr[index..<nextIndex], radix: 16) {
+            var index = hex.startIndex
+            while index < hex.endIndex {
+                let nextIndex = hex.index(index, offsetBy: 2, limitedBy: hex.endIndex) ?? hex.endIndex
+                if let byte = UInt8(hex[index..<nextIndex], radix: 16) {
                     result.append(byte)
                 }
                 index = nextIndex
