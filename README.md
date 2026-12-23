@@ -9,9 +9,9 @@ backend or as a standalone library for anything that emits StableHLO.
 
 - **JAX backend** via the standard PJRT plugin — `import jax` runs on the Apple GPU.
 - **Three execution backends** — MPSGraph (broad compatibility), custom Metal / Metal 4
-  MPP kernels (peak performance — **1.32× geomean faster than MLX** across 65 benchmarks at
-  `-O3` on Apple M5 Pro, winning all 8 categories), and heterogeneous GPU+ANE+CPU (parallel
-  execution across all three compute units sharing unified memory).
+  MPP kernels (peak performance — **1.32× (32%) faster than MLX** geomean across 65
+  benchmarks at `-O3` on Apple M5 Pro, winning all 8 categories), and heterogeneous
+  GPU+ANE+CPU (parallel execution across all three compute units sharing unified memory).
 - **XLA-style optimizer (O0–O3)** — simplification, canonicalization, producer-consumer
   fusion, MatMul/Conv epilogue fusion, register-resident FlashAttention-2, and memory-aware
   scheduling.
@@ -261,32 +261,35 @@ JAX-CPU itself calls). Verified against JAX CPU by reconstruction.
 ### MetalHLO vs MLX (Apple M5 Pro, 48 GB, macOS 26.6.2)
 
 Measured with the Release `mlx-comparison` suite (65 benchmarks across 8 categories,
-10 warmup + 50 timed iterations per benchmark). MetalHLO beats MLX in **all 8 categories**
-at both `-O2` and `-O3`, and `-O3` improves overall geomean speedup from **1.26× → 1.32×**
-(and average from **1.48× → 1.55×**) with zero regressions vs `-O2`:
+10 warmup + 50 timed iterations per benchmark). Ratios are **speedup over MLX**
+(`MLX time / MetalHLO time`; higher is better — e.g. **`1.25×` = 25% faster**,
+**`1.32×` = 32% faster**, **`2.00×` = 2× as fast / 50% less time**). MetalHLO beats MLX in
+**all 8 categories** at both `-O2` and `-O3`, and `-O3` improves overall geomean speedup
+from **1.26× (+26%) → 1.32× (+32%)** (and average from **1.48× → 1.55×**) with zero
+regressions vs `-O2`:
 
-| Category | Count | `-O2` vs MLX (geomean) | `-O3` vs MLX (geomean) | Key `-O3` Kernels / Highlights |
-|----------|------:|-----------------------:|-----------------------:|--------------------------------|
-| **Normalization** (`LayerNorm`) | 4 | **2.43×** (4/4) | **2.45×** (4/4) | SIMD-per-row fused LayerNorm (up to **5.47×** on `NORM-LN-004`) |
-| **Model MLP** (`2–4L`, `FFN`) | 5 | **1.69×** (3/5) | **1.81×** (3/5) | MPP cooperative-tensor `MatMul+Bias+Act` & `M=1` GEMV epilogues (**14.38×** on `768→3072→768` FFN) |
-| **Model Transformer** (`Attn`, `Softmax`) | 5 | **1.05×** (3/5) | **1.55×** (5/5) | Register-resident Metal 4 MPP TF32 FlashAttention-2 (**1.38×–1.88×** across `ATTN-001..004`, **1.45×–1.74× faster than `-O2`**) |
-| **Convolution** (`Conv2D`, `Conv+Bias+ReLU`) | 8 | **1.28×** (8/8) | **1.28×** (8/8) | MPP TF32 / `simdgroup_float8x8` implicit-GEMM Conv2D + fused in-register Bias+ReLU (**1.41×** on `CONV-008`) |
-| **Arithmetic** (binary, unary, broadcast) | 17 | **1.19×** (17/17) | **1.21×** (15/17) | Vectorized `float4` elementwise & fused chains (up to **3.80×** on `ARITH-B-003`) |
+| Category | Count | `-O2` speedup vs MLX (geomean) | `-O3` speedup vs MLX (geomean) | Key `-O3` Kernels / Highlights |
+|----------|------:|-------------------------------:|-------------------------------:|--------------------------------|
+| **Normalization** (`LayerNorm`) | 4 | **2.43×** (4/4) | **2.45×** (4/4) | SIMD-per-row fused LayerNorm (up to **5.47×** faster on `NORM-LN-004`) |
+| **Model MLP** (`2–4L`, `FFN`) | 5 | **1.69×** (3/5) | **1.81×** (3/5) | MPP cooperative-tensor `MatMul+Bias+Act` & `M=1` GEMV epilogues (**14.38×** faster on `768→3072→768` FFN) |
+| **Model Transformer** (`Attn`, `Softmax`) | 5 | **1.05×** (3/5) | **1.55×** (5/5) | Register-resident Metal 4 MPP TF32 FlashAttention-2 (**1.38×–1.88×** faster than MLX across `ATTN-001..004`, **1.45×–1.74× faster than `-O2`**) |
+| **Convolution** (`Conv2D`, `Conv+Bias+ReLU`) | 8 | **1.28×** (8/8) | **1.28×** (8/8) | MPP TF32 / `simdgroup_float8x8` implicit-GEMM Conv2D + fused in-register Bias+ReLU (**1.41×** faster on `CONV-008`) |
+| **Arithmetic** (binary, unary, broadcast) | 17 | **1.19×** (17/17) | **1.21×** (15/17) | Vectorized `float4` elementwise & fused chains (up to **3.80×** faster on `ARITH-B-003`) |
 | **Matrix** (`GEMM`, batched, transpose, reshape) | 16 | **1.21×** (16/16) | **1.20×** (15/16) | NAX / MPP TF32 GEMM (`4096²` at **1.01×** MLX), `float4` batched GEMM & transpose |
 | **Indexing** (`slice`, `gather`, `pad`, `concat`) | 4 | **1.13×** (4/4) | **1.18×** (4/4) | Zero-alloc buffer cache + custom Metal indexing kernels |
 | **Reduction** (`sum`, `max`, global/row/col) | 6 | **1.04×** (5/6) | **1.07×** (5/6) | 2-stage split global reduction, coalesced column reduction, `float4` row reduction |
-| **Overall** | **65** | **1.26×** (60/65, 1.48× avg) | **1.32×** (59/65, 1.55× avg) | **All 8/8 categories beat MLX** |
+| **Overall** | **65** | **1.26×** (+26%, 60/65) | **1.32×** (+32%, 59/65) | **All 8/8 categories faster than MLX** (1.55× arithmetic mean at `-O3`) |
 
 ### End-to-End Training & Multi-Backend Campaigns
 
 Full historical and architecture benchmarks are in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**:
 
 - **ResNet18 / CIFAR-10** (batch 256, fp32, Adam, Flax NNX, M5 Pro) — **0.276 s/step vs
-  2.40 s on JAX CPU = 8.7×**, three runs at zero variance. Loss tracks the CPU reference
-  (1.729 vs 1.725 at step 30). See [the benchmark](Examples/Benchmarks/resnet_cifar10).
-- **nanoGPT** (6L/384d, batch 16, seq 256, M5 Pro) — 74.4 ms/step vs MLX 59.5 ms (1.25×),
-  where GPU-busy (~60.8 ms) already matches MLX's entire step; the residual is host
-  dispatch overhead on reverse-mode autodiff graphs. See
+  2.40 s on JAX CPU = 8.7× faster**, three runs at zero variance. Loss tracks the CPU
+  reference (1.729 vs 1.725 at step 30). See [the benchmark](Examples/Benchmarks/resnet_cifar10).
+- **nanoGPT** (6L/384d, batch 16, seq 256, M5 Pro) — **74.4 ms/step vs MLX 59.5 ms
+  (1.25× slower / 0.80× MLX speed)**, where GPU-busy (~60.8 ms) already matches MLX's
+  entire step; the residual is host dispatch overhead on reverse-mode autodiff graphs. See
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md#end-to-end-training-gap-nanogpt--investigation-status).
 - **Multi-backend (M1)** — across MetalHLO's own backends, custom Metal kernels beat
   MPSGraph 1.2–3.4× on element-wise ops, batch norm, transpose/reshape, and MLP/FFN
@@ -340,18 +343,18 @@ active investigation.
 ## Testing
 
 ```bash
-swift test --no-parallel                                # full suite (1,314 tests across 179 suites)
-swift test --filter 'MetalHLOCoreTests' --no-parallel   # core compiler/optimizer (791 tests)
+swift test --no-parallel                                # full suite (1,324 tests across 180 suites)
+swift test --filter 'MetalHLOCoreTests' --no-parallel   # core compiler/optimizer (800 tests)
 swift test --filter 'O3CorrectnessTests' --no-parallel  # O3 fused-kernel numerical verification
 ```
 
 | Target | Description | Tests |
 |--------|-------------|------:|
-| `MetalHLOCoreTests` | Core parser, optimizer passes, codegen, and runtime | 791 |
+| `MetalHLOCoreTests` | Core parser, optimizer passes, codegen, and runtime | 800 |
 | `MetalHLOTests` | End-to-end integration, O0–O3 correctness, and StableHLO conformance | 445 |
 | `ANERuntimeTests` | Apple Neural Engine runtime & heterogeneous partitioning | 66 |
-| `PJRTMetalHLOTests` | PJRT C API plugin lifecycle and execution | 12 |
-| **Total** | **179 test suites** | **1,314** |
+| `PJRTMetalHLOTests` | PJRT C API plugin lifecycle and execution | 13 |
+| **Total** | **180 test suites** | **1,324** |
 
 > Passing `--no-parallel` is recommended to avoid concurrent Metal GPU contention during
 > test execution.
