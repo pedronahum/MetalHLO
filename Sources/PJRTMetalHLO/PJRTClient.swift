@@ -113,14 +113,55 @@ func pjrt_plugin_initialize(
     return nil
 }
 
+// Process-lifetime plugin attributes advertising StableHLO compatibility.
+// Without `stablehlo_current_version`, JAX 0.12+ falls back to legacy v1.20.0
+// and fails to serialize newer ops like `stablehlo.fma` (`vhlo.fma_v1`).
+private final class PJRTPluginAttributesStorage: @unchecked Sendable {
+    let attributes: UnsafeMutablePointer<PJRT_NamedValue>
+    let count: Int
+
+    init() {
+        let curName = strdup("stablehlo_current_version")!
+        let curVals = UnsafeMutablePointer<Int64>.allocate(capacity: 3)
+        curVals[0] = 1; curVals[1] = 27; curVals[2] = 4
+
+        let minName = strdup("stablehlo_minimum_version")!
+        let minVals = UnsafeMutablePointer<Int64>.allocate(capacity: 3)
+        minVals[0] = 0; minVals[1] = 9; minVals[2] = 0
+
+        var curAttr = PJRT_NamedValue()
+        curAttr.struct_size = MemoryLayout<PJRT_NamedValue>.size
+        curAttr.name = UnsafePointer(curName)
+        curAttr.name_size = strlen(curName)
+        curAttr.type = PJRT_NamedValue_kInt64List
+        curAttr.int64_array_value = UnsafePointer(curVals)
+        curAttr.value_size = 3
+
+        var minAttr = PJRT_NamedValue()
+        minAttr.struct_size = MemoryLayout<PJRT_NamedValue>.size
+        minAttr.name = UnsafePointer(minName)
+        minAttr.name_size = strlen(minName)
+        minAttr.type = PJRT_NamedValue_kInt64List
+        minAttr.int64_array_value = UnsafePointer(minVals)
+        minAttr.value_size = 3
+
+        self.count = 2
+        self.attributes = .allocate(capacity: 2)
+        self.attributes[0] = curAttr
+        self.attributes[1] = minAttr
+    }
+}
+
+private let pluginAttributesStorage = PJRTPluginAttributesStorage()
+
 func pjrt_plugin_attributes(
     _ args: UnsafeMutablePointer<PJRT_Plugin_Attributes_Args>?
 ) -> UnsafeMutablePointer<PJRT_Error>? {
     guard let args = args else {
         return makeError(PJRT_Error_Code_INVALID_ARGUMENT, "NULL args")
     }
-    args.pointee.num_attributes = 0
-    args.pointee.attributes = nil
+    args.pointee.num_attributes = pluginAttributesStorage.count
+    args.pointee.attributes = UnsafePointer(pluginAttributesStorage.attributes)
     return nil
 }
 

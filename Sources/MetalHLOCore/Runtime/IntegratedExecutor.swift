@@ -508,7 +508,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
                     rs.addAllocation(buf)
                 }
                 rs.commit()
-                self.commandQueue.addResidencySet(rs)
+                rs.requestResidency()
                 self.residencySet = rs
             }
         }
@@ -522,7 +522,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
 
     deinit {
         if #available(macOS 15, *), let rs = residencySet as? MTLResidencySet {
-            commandQueue.removeResidencySet(rs)
+            rs.endResidency()
         }
     }
 
@@ -831,6 +831,9 @@ public final class IntegratedExecutor: @unchecked Sendable {
                 made = commandQueue.makeCommandBuffer()
             }
             guard let cb = made else { throw IntegratedExecutorError.commandBufferCreationFailed }
+            if #available(macOS 15, *), let rs = residencySet as? MTLResidencySet {
+                cb.useResidencySet(rs)
+            }
             if let label = config.debugLabel { cb.label = label }
             return cb
         }

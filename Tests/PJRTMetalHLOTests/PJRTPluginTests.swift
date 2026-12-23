@@ -465,4 +465,35 @@ struct PJRTPluginTests {
         destroyLoadedExecutable(loadedExe2)
         destroyClient(clientPtr)
     }
+
+    @Test("Plugin attributes advertise StableHLO current and minimum versions")
+    func pluginAttributesAdvertiseStableHLOVersions() {
+        var args = PJRT_Plugin_Attributes_Args()
+        args.struct_size = MemoryLayout<PJRT_Plugin_Attributes_Args>.size
+        let err = pjrt_plugin_attributes(&args)
+        #expect(err == nil)
+        #expect(args.num_attributes >= 2)
+        guard let attrs = args.attributes else {
+            Issue.record("Expected non-null plugin attributes array")
+            return
+        }
+
+        var foundCurrent: [Int64]?
+        var foundMinimum: [Int64]?
+        for i in 0..<args.num_attributes {
+            let nv = attrs[i]
+            let nameBytes = UnsafeBufferPointer(start: nv.name, count: nv.name_size)
+            let name = String(decoding: nameBytes.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            if nv.type == PJRT_NamedValue_kInt64List, let ptr = nv.int64_array_value {
+                let vals = Array(UnsafeBufferPointer(start: ptr, count: nv.value_size))
+                if name == "stablehlo_current_version" {
+                    foundCurrent = vals
+                } else if name == "stablehlo_minimum_version" {
+                    foundMinimum = vals
+                }
+            }
+        }
+        #expect(foundCurrent == [1, 27, 4])
+        #expect(foundMinimum == [0, 9, 0])
+    }
 }

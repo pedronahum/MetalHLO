@@ -49,7 +49,9 @@ public struct WhileLoopUnroller {
         }
 
         var counter = 0
-        let newOps = unrollOperations(entry.operations, counter: &counter)
+        var renames: [String: String] = [:]
+        let newOps = unrollOperations(entry.operations, counter: &counter, outRenames: &renames)
+        let newReturnValues = entry.returnValues.map { renames[$0] ?? $0 }
 
         let newEntry = HLOFunction(
             name: entry.name,
@@ -57,7 +59,7 @@ public struct WhileLoopUnroller {
             inputs: entry.inputs,
             outputTypes: entry.outputTypes,
             operations: newOps,
-            returnValues: entry.returnValues
+            returnValues: newReturnValues
         )
 
         // Keep the other functions (e.g. @closed_call) intact for the inliner.
@@ -77,10 +79,12 @@ public struct WhileLoopUnroller {
     /// loop-carried values.
     private static func unrollOperations(
         _ ops: [HLOOperation],
-        counter: inout Int
+        counter: inout Int,
+        outRenames: inout [String: String]
     ) -> [HLOOperation] {
         var renames: [String: String] = [:]
         var result: [HLOOperation] = []
+        defer { outRenames = renames }
 
         // Index of constants defined in this op list, so the induction var's
         // initial value (a while operand) can be read by name.

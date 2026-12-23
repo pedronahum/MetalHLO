@@ -37,7 +37,9 @@ private func convertBytecodeToText(_ bytecode: Data) -> Result<String, BytecodeE
         # Strip result annotations like {jax.result_info = "..."}
         text = re.sub(r'\{jax\.\w+\s*=\s*"[^"]*"\}', '', text)
         # Strip SDY sharding mesh declarations and annotations
-        text = re.sub(r'^\s*sdy\.mesh\s+@\S+\s*=\s*<[^>]*>\s*$', '', text, flags=re.MULTILINE)
+        # JAX 0.12+ attaches trailing attributes like `{stablehlo.mesh = {axes = []}}`
+        # to `sdy.mesh` declarations; strip the full line.
+        text = re.sub(r'^\s*sdy\.mesh\s+@\S+\s*=\s*<[^>]*>.*$', '', text, flags=re.MULTILINE)
         text = re.sub(r'\{sdy\.sharding\s*=\s*#sdy\.sharding<[^>]*>\}', '', text)
         # Strip sdy.sharding_constraint passthrough ops:
         #   %out = sdy.sharding_constraint %in <@mesh, [...]> : type

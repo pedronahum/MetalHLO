@@ -118,6 +118,16 @@ public final class Parser {
             if checkIdentifier("func.func") || checkIdentifier("func") {
                 let function = try parseFunction()
                 functions.append(function)
+            } else if check(.leftBrace) {
+                // Skip balanced `{ ... }` blocks inside unknown top-level declarations
+                // (e.g., JAX 0.12+ `sdy.mesh @m = <[]> {stablehlo.mesh = {axes = []}}`)
+                // so inner `}` tokens don't terminate the enclosing `module { ... }`.
+                var depth = 0
+                repeat {
+                    if check(.leftBrace) { depth += 1 }
+                    else if check(.rightBrace) { depth -= 1 }
+                    advance()
+                } while depth > 0 && !check(.eof)
             } else {
                 // Skip unknown top-level declarations (e.g., sdy.mesh)
                 advance()
@@ -1068,6 +1078,33 @@ public final class Parser {
     private func parseOperationGivenResult(result: String, resultCount: Int) throws -> HLOOperation {
         // Parse operation name (e.g., stablehlo.add)
         let opName = try parseOperationName()
+
+        // StableHLO 1.21+ / JAX 0.12+ fused multiply-add:
+        //   %r = stablehlo.fma %a, %b, %c : T
+        // Lower directly to multiply(%a, %b) + %c so every backend (MPSGraph,
+        // Metal codegen, ProducerConsumerFusion, ANE) supports it uniformly.
+        if opName == "stablehlo.fma" {
+            let (operands, _, resultType) = try parseOperationBody(kind: .add)
+            guard operands.count >= 3 else {
+                throw ParseError.invalidOperation(
+                    "stablehlo.fma expects 3 operands, got \(operands.count)",
+                    location: currentToken.location
+                )
+            }
+            let mulResult = "\(result)_fma_mul"
+            pendingExpansion.append(HLOOperation(
+                result: mulResult,
+                kind: .multiply,
+                operands: [operands[0], operands[1]],
+                resultType: resultType
+            ))
+            return HLOOperation(
+                result: result,
+                kind: .add,
+                operands: [mulResult, operands[2]],
+                resultType: resultType
+            )
+        }
 
         // CHLO special functions: expanded into elementwise StableHLO ops.
         if opName == "chlo.lgamma" || opName == "chlo.digamma" || opName == "chlo.polygamma" {
@@ -2970,7 +3007,7 @@ public final class Parser {
                     let next = peekNext()
                     let intTypes: Set<String> = ["i1", "i8", "i16", "i32", "i64", "index",
                                                  "ui8", "ui16", "ui32", "ui64"]
-                    if next.kind == .identifier, intTypes.contains(next.text) {
+                    if intTypes.contains(next.text) {
                         advance()  // ':'
                         advance()  // 'i64'
                     }

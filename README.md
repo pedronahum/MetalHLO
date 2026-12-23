@@ -18,7 +18,10 @@ backend or as a standalone library for anything that emits StableHLO.
 - **Training support** — full forward and backward passes; verified end-to-end against
   JAX CPU on ResNet18 (**8.7× faster**), nanoGPT, and Flax models.
 
-Tested against **JAX 0.10.0** and **Flax 0.12.7** with optax 0.2.8.
+Tested against **JAX 0.12.2**, **Flax 0.12.12**, and **optax 0.2.9** (Python 3.12+;
+`flax.linen` works out of the box, while upstream `flax 0.12.12`'s `nnx` imports the
+removed `jax._src.tree_util._registry` on JAX 0.12.x — MetalHLO passes all 12 NNX tests
+once that symbol is shimmed).
 
 ## Requirements
 
@@ -169,7 +172,7 @@ MetalHLO is a fully-functional JAX backend. Each row links to the test that exer
 | **O2** *(default)* | O1 + CSE, shape canonicalization (reshape/transpose/broadcast), producer-consumer elementwise fusion, LayerNorm/RMSNorm/BatchNorm fusion, softmax fusion, MatMul+Bias+Activation epilogue fusion (MPP cooperative tensor & `M=1` GEMV), transpose folding | General production |
 | **O3** *(aggressive)* | O2 + register-resident Metal 4 MPP TF32 FlashAttention-2 (`attention-fusion`), fused Conv2D+Bias+Activation MPP/simdgroup epilogues (`conv-bias-act-fusion`), single-pass tiled MPP FFN (`ffn-fusion` for large-batch small-output MLPs), vectorized `float4` GELU/SiLU (`gelu-fusion`), sibling fusion, copy elimination, and memory-aware scheduling | Maximum inference throughput |
 
-All four optimization levels pass the full 1,314-test suite (including strict O3-vs-O0
+All four optimization levels pass the full 1,324-test suite (including strict O3-vs-O0
 and O3-vs-MPSGraph numerical verification in
 [O3CorrectnessTests.swift](Tests/MetalHLOTests/O3CorrectnessTests.swift)). Pure-forward
 guards on `attention-fusion`, `gelu-fusion`, `conv-bias-act-fusion`, and `ffn-fusion`
@@ -220,7 +223,7 @@ workloads need.
 
 | Category | Operations |
 |----------|------------|
-| **Binary** | add, subtract, multiply, divide, maximum, minimum, power, atan2 |
+| **Binary** | add, subtract, multiply, divide, maximum, minimum, power, atan2, fma |
 | **Unary** | negate, abs, exp, log, sqrt, rsqrt, sin, cos, tan, tanh, floor, ceil, sign, logistic, is_finite, expm1, log1p, cbrt, round_nearest_afz, round_nearest_even |
 | **Bitwise** | not, and, or, xor, shift_left, shift_right_arithmetic, shift_right_logical, popcnt |
 | **Type conversion** | convert, bitcast_convert, reduce_precision |

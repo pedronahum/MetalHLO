@@ -499,11 +499,11 @@ public final class CodeGenerator: @unchecked Sendable {
         let totalElements = outputShape.reduce(1, *)
         let entryPoint = "kernel_\(opKind.rawValue)"
         let metalType = metalTypeName(for: elementType)
-        // Metal's math intrinsics (sqrt, exp, log, ...) don't have direct
-        // bfloat overloads — they return fp32 from a bfloat input. For
-        // bfloat we therefore take the same path as integer types: cast
-        // through float, then back to bfloat at assignment.
-        let isFloat = isFloatType(elementType) && elementType != .bfloat16
+        // `generateUnaryKernel` and `generateBinaryKernel` widen half4 and bfloat4
+        // inputs to float4 (and scalar remainder to float) before evaluating the
+        // operation expression, then cast back to half4/bfloat4. All floating-point
+        // types therefore use standard float math expressions directly.
+        let isFloat = isFloatType(elementType)
 
         var source = """
         #include <metal_stdlib>
@@ -673,25 +673,30 @@ public final class CodeGenerator: @unchecked Sendable {
         case .xor:
             source += generateBinaryKernel(entryPoint: entryPoint, operation: "a ^ b", metalType: metalType)
         case .not:
-            source += generateUnaryKernel(entryPoint: entryPoint, operation: "~x", metalType: metalType)
+            // StableHLO `not` is logical NOT on i1 (bool) and bitwise NOT on integers.
+            // In Metal/C++, `~bool(x)` promotes to int (-2 or -1), which is always true.
+            let notOp = (elementType == .int1) ? "!x" : "~x"
+            source += generateUnaryKernel(entryPoint: entryPoint, operation: notOp, metalType: metalType)
         case .shiftLeft:
             // StableHLO: shift_left(a, b) returns 0 if b >= bit_width.
             // Metal/C: shifting by >= bit_width is undefined behavior.
             let bitWidthL = elementByteSize(for: elementType) * 8
             // Shift counts are unsigned in StableHLO: a negative count is >= bit_width.
+            // Narrow unsigned types (uchar/ushort) promote to int on <<; narrow back before as_type.
             let uL = Self.unsignedMetalType(metalType)
-            source += generateBinaryKernel(entryPoint: entryPoint, operation: "(\(uL)(b) >= \(bitWidthL)) ? (\(metalType))(0) : as_type<\(metalType)>(\(uL)(a) << \(uL)(b))", metalType: metalType)
+            source += generateBinaryKernel(entryPoint: entryPoint, operation: "(\(uL)(b) >= \(bitWidthL)) ? (\(metalType))(0) : as_type<\(metalType)>(\(uL)(\(uL)(a) << \(uL)(b)))", metalType: metalType)
         case .shiftRightLogical:
             // StableHLO: shift_right_logical(a, b) returns 0 if b >= bit_width.
             let bitWidthRL = elementByteSize(for: elementType) * 8
             // Logical: shift the bits as unsigned (`>>` on a signed type is arithmetic).
+            // Narrow unsigned types (uchar/ushort) promote to int on >>; narrow back before as_type.
             let uRL = Self.unsignedMetalType(metalType)
-            source += generateBinaryKernel(entryPoint: entryPoint, operation: "(\(uRL)(b) >= \(bitWidthRL)) ? (\(metalType))(0) : as_type<\(metalType)>(\(uRL)(a) >> \(uRL)(b))", metalType: metalType)
+            source += generateBinaryKernel(entryPoint: entryPoint, operation: "(\(uRL)(b) >= \(bitWidthRL)) ? (\(metalType))(0) : as_type<\(metalType)>(\(uRL)(\(uRL)(a) >> \(uRL)(b)))", metalType: metalType)
         case .shiftRightArithmetic:
             // StableHLO: shift_right_arithmetic(a, b) returns sign-fill if b >= bit_width.
             let bitWidthRA = elementByteSize(for: elementType) * 8
             let uRA = Self.unsignedMetalType(metalType)
-            source += generateBinaryKernel(entryPoint: entryPoint, operation: "(\(uRA)(b) >= \(bitWidthRA)) ? (a >> \(bitWidthRA - 1)) : (a >> b)", metalType: metalType)
+            source += generateBinaryKernel(entryPoint: entryPoint, operation: "(\(uRA)(b) >= \(bitWidthRA)) ? (\(metalType))(a >> \(bitWidthRA - 1)) : (\(metalType))(a >> b)", metalType: metalType)
 
         // Comparison operations (output is bool/i1)
         case .compare:
@@ -8830,15 +8835,15 @@ public final class CodeGenerator: @unchecked Sendable {
         case .shiftLeft:
             let bwL = metalType == "ulong" || metalType == "long" ? 64 : (metalType == "ushort" || metalType == "short" ? 16 : (metalType == "uchar" || metalType == "char" ? 8 : 32))
             let uL = Self.unsignedMetalType(metalType)
-            return "\(prefix)(\(uL)(\(right)) >= \(bwL)) ? (\(metalType))(0) : as_type<\(metalType)>(\(uL)(\(left)) << \(uL)(\(right)));\n"
+            return "\(prefix)(\(uL)(\(right)) >= \(bwL)) ? (\(metalType))(0) : as_type<\(metalType)>(\(uL)(\(uL)(\(left)) << \(uL)(\(right))));\n"
         case .shiftRightLogical:
             let bwRL = metalType == "ulong" || metalType == "long" ? 64 : (metalType == "ushort" || metalType == "short" ? 16 : (metalType == "uchar" || metalType == "char" ? 8 : 32))
             let uRL = Self.unsignedMetalType(metalType)
-            return "\(prefix)(\(uRL)(\(right)) >= \(bwRL)) ? (\(metalType))(0) : as_type<\(metalType)>(\(uRL)(\(left)) >> \(uRL)(\(right)));\n"
+            return "\(prefix)(\(uRL)(\(right)) >= \(bwRL)) ? (\(metalType))(0) : as_type<\(metalType)>(\(uRL)(\(uRL)(\(left)) >> \(uRL)(\(right))));\n"
         case .shiftRightArithmetic:
             let bwRA = metalType == "ulong" || metalType == "long" ? 64 : (metalType == "ushort" || metalType == "short" ? 16 : (metalType == "uchar" || metalType == "char" ? 8 : 32))
             let uRA = Self.unsignedMetalType(metalType)
-            return "\(prefix)(\(uRA)(\(right)) >= \(bwRA)) ? ((\(left)) >> \(bwRA - 1)) : ((\(left)) >> (\(right)));\n"
+            return "\(prefix)(\(uRA)(\(right)) >= \(bwRA)) ? (\(metalType))((\(left)) >> \(bwRA - 1)) : (\(metalType))((\(left)) >> (\(right)));\n"
         default:
             return "\(prefix)\(left);\n"  // Fallback
         }

@@ -86,7 +86,7 @@ public final class Analyzer: @unchecked Sendable {
             return inferReductionShape(op, inputShapes: inputShapes)
 
         case .broadcastInDim:
-            return op.attributes.dimensions ?? inputShapes.first ?? []
+            return op.resultType.shape
 
         case .reshape, .dynamicReshape:
             return op.resultType.shape
@@ -224,7 +224,8 @@ public final class Analyzer: @unchecked Sendable {
             }
         }
 
-        return resultShape.isEmpty ? [1] : resultShape
+        // Full reduction produces a rank-0 scalar `[]` in StableHLO, never `[1]`.
+        return resultShape
     }
 
     /// Infers shape for transpose operations.

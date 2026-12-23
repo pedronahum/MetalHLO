@@ -50,6 +50,12 @@ public final class LargeTensorStorage: @unchecked Sendable {
     /// Only set when this `LargeTensorStorage` exclusively owns a cache-allocated buffer.
     private let recycleCache: MetalBufferCache?
 
+    /// Optional retained owner (e.g. an input's `BufferStorage` or shared output
+    /// `LargeTensorStorage`) whose `deinit` recycles `buffer`. Keeping it alive prevents
+    /// premature recycling into `MetalBufferCache` when an output aliases an input or
+    /// another return slot.
+    private let owner: AnyObject?
+
     /// The number of elements.
     public var count: Int {
         shape.isEmpty ? 1 : shape.reduce(1, *)
@@ -93,6 +99,7 @@ public final class LargeTensorStorage: @unchecked Sendable {
 
         self.buffer = buffer
         self.recycleCache = cache
+        self.owner = nil
     }
 
     /// Creates storage from Float data, copying directly to GPU buffer.
@@ -123,6 +130,7 @@ public final class LargeTensorStorage: @unchecked Sendable {
 
         self.buffer = buffer
         self.recycleCache = cache
+        self.owner = nil
     }
 
     /// Creates storage from Int32 data, copying directly to GPU buffer.
@@ -146,6 +154,7 @@ public final class LargeTensorStorage: @unchecked Sendable {
 
         self.buffer = buffer
         self.recycleCache = cache
+        self.owner = nil
     }
 
     /// Creates storage from raw bytes, copying directly to GPU buffer.
@@ -176,6 +185,7 @@ public final class LargeTensorStorage: @unchecked Sendable {
 
         self.buffer = buffer
         self.recycleCache = cache
+        self.owner = nil
     }
 
     /// Creates storage wrapping an existing MTLBuffer.
@@ -183,22 +193,20 @@ public final class LargeTensorStorage: @unchecked Sendable {
     /// The buffer is NOT copied - this creates a view over the existing buffer.
     /// When `recycleCache` is provided, ownership transfers to this storage and
     /// `buffer` is returned to `recycleCache` upon `deinit`.
-    ///
-    /// - Parameters:
-    ///   - buffer: Existing Metal buffer.
-    ///   - shape: The tensor shape.
-    ///   - elementType: The element type.
-    ///   - recycleCache: Optional cache to recycle `buffer` into on `deinit`.
+    /// When `owner` is provided, this storage keeps `owner` alive so `buffer` is not
+    /// prematurely recycled into `MetalBufferCache` while this view is still in use.
     public init(
         buffer: MTLBuffer,
         shape: [Int],
         elementType: ElementType,
-        recycleCache: MetalBufferCache? = nil
+        recycleCache: MetalBufferCache? = nil,
+        owner: AnyObject? = nil
     ) {
         self.buffer = buffer
         self.shape = shape
         self.elementType = elementType
         self.recycleCache = recycleCache
+        self.owner = owner
     }
 
     deinit {

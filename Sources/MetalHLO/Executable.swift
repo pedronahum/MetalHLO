@@ -447,25 +447,21 @@ public final class Executable: @unchecked Sendable {
         }
 
         let outputNames = executor.executable.outputOrder
-        // Only attach `recycleCache` to an output buffer when it is exclusively
-        // owned by this single returned `Buffer` (not an input passthrough, not
-        // a precompiled constant buffer, and not aliased across multiple return
-        // slots like `return %0, %0`).
-        var bufferUseCounts: [ObjectIdentifier: Int] = [:]
-        var nonRecyclableIDs = Set<ObjectIdentifier>()
+        // Track input and constant MTLBuffers so aliased outputs NEVER drop ARC
+        // ownership of an input's cache-recycled LargeTensorStorage (which would
+        // cause premature recycling into MetalBufferCache when the input is freed)
+        // and never double-recycle a constant or multi-returned output buffer.
+        var inputByBufferID: [ObjectIdentifier: Buffer] = [:]
+        var constantBufferIDs = Set<ObjectIdentifier>()
+        var sharedOutputOwners: [ObjectIdentifier: LargeTensorStorage] = [:]
         if zeroCopy {
             for input in inputs {
                 if let mb = input.storage.metalBuffer {
-                    nonRecyclableIDs.insert(ObjectIdentifier(mb))
+                    inputByBufferID[ObjectIdentifier(mb)] = input
                 }
             }
             for (_, cb) in executor.executable.constantBuffers {
-                nonRecyclableIDs.insert(ObjectIdentifier(cb))
-            }
-            for mb in result.outputs {
-                if let mb {
-                    bufferUseCounts[ObjectIdentifier(mb), default: 0] += 1
-                }
+                constantBufferIDs.insert(ObjectIdentifier(cb))
             }
         }
 
@@ -483,14 +479,50 @@ public final class Executable: @unchecked Sendable {
             }
             if zeroCopy {
                 let objID = ObjectIdentifier(metalBuffer)
-                let canRecycle = !nonRecyclableIDs.contains(objID) && (bufferUseCounts[objID] == 1)
-                let large = LargeTensorStorage(
-                    buffer: metalBuffer,
-                    shape: spec.shape,
-                    elementType: spec.elementType,
-                    recycleCache: canRecycle ? bufferCache : nil
-                )
-                buffers.append(Buffer(storage: BufferStorage(largeTensor: large, device: device)))
+                if let inputBuf = inputByBufferID[objID] {
+                    // Output aliases an input buffer: retain the input's storage so its
+                    // LargeTensorStorage cannot recycle the MTLBuffer while this output lives.
+                    let expectedType = ElementType.fromCoreType(spec.elementType)
+                    if inputBuf.shape == spec.shape && inputBuf.elementType == expectedType {
+                        buffers.append(inputBuf)
+                    } else {
+                        let large = LargeTensorStorage(
+                            buffer: metalBuffer,
+                            shape: spec.shape,
+                            elementType: spec.elementType,
+                            recycleCache: nil,
+                            owner: inputBuf.storage
+                        )
+                        buffers.append(Buffer(storage: BufferStorage(largeTensor: large, device: device)))
+                    }
+                } else if constantBufferIDs.contains(objID) {
+                    let large = LargeTensorStorage(
+                        buffer: metalBuffer,
+                        shape: spec.shape,
+                        elementType: spec.elementType,
+                        recycleCache: nil
+                    )
+                    buffers.append(Buffer(storage: BufferStorage(largeTensor: large, device: device)))
+                } else if let existingOwner = sharedOutputOwners[objID] {
+                    // Same freshly computed output returned in multiple slots (e.g. `return %0, %0`).
+                    let large = LargeTensorStorage(
+                        buffer: metalBuffer,
+                        shape: spec.shape,
+                        elementType: spec.elementType,
+                        recycleCache: nil,
+                        owner: existingOwner
+                    )
+                    buffers.append(Buffer(storage: BufferStorage(largeTensor: large, device: device)))
+                } else {
+                    let large = LargeTensorStorage(
+                        buffer: metalBuffer,
+                        shape: spec.shape,
+                        elementType: spec.elementType,
+                        recycleCache: bufferCache
+                    )
+                    sharedOutputOwners[objID] = large
+                    buffers.append(Buffer(storage: BufferStorage(largeTensor: large, device: device)))
+                }
             } else {
                 let byteCount = metalBuffer.length
                 let data = Data(bytes: metalBuffer.contents(), count: byteCount)
