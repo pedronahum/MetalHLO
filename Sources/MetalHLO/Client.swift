@@ -208,17 +208,130 @@ public final class Client: @unchecked Sendable {
             return try compile(mlir)
         }
 
-        // The codegen conv kernel is a naive 1-thread-per-output direct conv
-        // (~3-4x slower than MPSCNNConvolution). Upgrade conv-containing graphs to
-        // the heterogeneous path, which routes conv to MPSGraph while keeping the
-        // fast codegen kernels for everything else.
+        // Pointwise 1×1 NHWC stride-1 pad-0 ungrouped fp32 convolutions lower
+        // directly to our MPP cooperative-tensor GEMM on the integrated Metal
+        // path (0.15ms host floor vs MPSGraph's ~0.25ms). Other spatial convs
+        // route to MPSGraph (or heterogeneous GPU+ANE when profitable).
         if env["METALHLO_CONV_MPSGRAPH"] != "0", mlir.contains("stablehlo.convolution") {
+            let parser = Parser(source: mlir)
+            if let parsed = try? parser.parse() {
+                let convOps = parsed.function.operations.filter { $0.kind == .convolution }
+                let supportsMPP: Bool = {
+                    if env["METALHLO_DISABLE_MPP"] == "1" { return false }
+                    if #available(macOS 26.0, iOS 26.0, *) {
+                        return device.supportsFamily(.apple9)
+                    }
+                    return false
+                }()
+                let allCodegenConv = !convOps.isEmpty && convOps.allSatisfy { op in
+                    (supportsMPP && Self.isFastPointwise1x1Conv(op, function: parsed.function))
+                    || Self.isFastSmallSpatialConv(op, function: parsed.function)
+                }
+                if allCodegenConv {
+                    return try compileGPUOnlyCodegen(mlir, config: config)
+                }
+                // Check if the heterogeneous partitioner actually splits work onto ANE;
+                // if all ops land in a single GPU partition, compile directly to MPSGraph
+                // to skip HeterogeneousExecutor's per-call dictionary & lock overhead.
+                let plan = GPUANEPartitioner().partition(parsed.function)
+                if plan.partitions.count == 1 && plan.partitions[0].device == .gpu {
+                    return try compile(mlir)
+                }
+            }
             var hetConfig = config
             hetConfig.devicePolicy = .auto
             return try compileHeterogeneous(mlir, config: hetConfig)
         }
 
         return try compileGPUOnlyCodegen(mlir, config: config)
+    }
+
+    /// Returns true if `op` is a 1×1 NHWC stride-1 pad-0 ungrouped fp32 conv2d
+    /// that maps directly to `CodeGenerator.generatePointwise1x1ConvMPPSource`.
+    private static func isFastPointwise1x1Conv(_ op: HLOOperation, function: HLOFunction) -> Bool {
+        guard op.kind == .convolution,
+              op.operands.count >= 2,
+              op.resultType.elementType == .float32,
+              op.resultType.shape.count == 4 else { return false }
+        func shapeOf(_ tid: TensorID) -> [Int]? {
+            if let def = function.operations.first(where: { $0.result == tid }) {
+                return def.resultType.shape
+            }
+            return function.inputs.first(where: { $0.name == tid })?.type.shape
+        }
+        guard let inShape = shapeOf(op.operands[0]),
+              let wShape = shapeOf(op.operands[1]),
+              inShape.count == 4, wShape.count == 4,
+              wShape[0] == 1, wShape[1] == 1 else { return false }
+        let dn = op.attributes.convolutionDimensionNumbers
+        let inBatch = dn?.inputBatchDimension ?? 0
+        let inFeat = dn?.inputFeatureDimension ?? 3
+        let inSpat = dn?.inputSpatialDimensions ?? [1, 2]
+        let kInFeat = dn?.kernelInputFeatureDimension ?? 2
+        let kOutFeat = dn?.kernelOutputFeatureDimension ?? 3
+        let kSpat = dn?.kernelSpatialDimensions ?? [0, 1]
+        let outBatch = dn?.outputBatchDimension ?? 0
+        let outFeat = dn?.outputFeatureDimension ?? 3
+        let outSpat = dn?.outputSpatialDimensions ?? [1, 2]
+        guard inBatch == 0, inSpat == [1, 2], inFeat == 3,
+              kSpat == [0, 1], kInFeat == 2, kOutFeat == 3,
+              outBatch == 0, outSpat == [1, 2], outFeat == 3 else { return false }
+        let strides = op.attributes.windowStrides ?? [1, 1]
+        let padding = op.attributes.convPadding ?? [[0, 0], [0, 0]]
+        let rhsDil = op.attributes.rhsDilation ?? [1, 1]
+        let lhsDil = op.attributes.lhsDilation ?? [1, 1]
+        let fgc = op.attributes.featureGroupCount ?? 1
+        let bgc = op.attributes.batchGroupCount ?? 1
+        guard strides == [1, 1], padding == [[0, 0], [0, 0]],
+              rhsDil == [1, 1], lhsDil == [1, 1],
+              fgc == 1, bgc == 1 else { return false }
+        let M = op.resultType.shape[0] * op.resultType.shape[1] * op.resultType.shape[2]
+        let K = inShape[3]
+        let N = op.resultType.shape[3]
+        return M >= 32 && K >= 16 && K % 16 == 0 && N >= 16
+    }
+
+    /// Returns true if `op` is a small batch=1 NHWC fp32 spatial conv2d
+    /// (<= 150M MACs, `Cout >= 64 && Cout % 8 == 0`) where our custom Metal
+    /// implicit-GEMM simdgroup_float8x8 kernel beats MPSGraph's host dispatch floor.
+    private static func isFastSmallSpatialConv(_ op: HLOOperation, function: HLOFunction) -> Bool {
+        guard op.kind == .convolution,
+              op.operands.count >= 2,
+              op.resultType.elementType == .float32,
+              op.resultType.shape.count == 4,
+              op.resultType.shape[0] == 1 else { return false }
+        func shapeOf(_ tid: TensorID) -> [Int]? {
+            if let def = function.operations.first(where: { $0.result == tid }) {
+                return def.resultType.shape
+            }
+            return function.inputs.first(where: { $0.name == tid })?.type.shape
+        }
+        guard let inShape = shapeOf(op.operands[0]),
+              let wShape = shapeOf(op.operands[1]),
+              inShape.count == 4, wShape.count == 4 else { return false }
+        let dn = op.attributes.convolutionDimensionNumbers
+        let inBatch = dn?.inputBatchDimension ?? 0
+        let inFeat = dn?.inputFeatureDimension ?? 3
+        let inSpat = dn?.inputSpatialDimensions ?? [1, 2]
+        let kInFeat = dn?.kernelInputFeatureDimension ?? 2
+        let kOutFeat = dn?.kernelOutputFeatureDimension ?? 3
+        let kSpat = dn?.kernelSpatialDimensions ?? [0, 1]
+        let outBatch = dn?.outputBatchDimension ?? 0
+        let outFeat = dn?.outputFeatureDimension ?? 3
+        let outSpat = dn?.outputSpatialDimensions ?? [1, 2]
+        guard inBatch == 0, inSpat == [1, 2], inFeat == 3,
+              kSpat == [0, 1], kInFeat == 2, kOutFeat == 3,
+              outBatch == 0, outSpat == [1, 2], outFeat == 3 else { return false }
+        let fgc = op.attributes.featureGroupCount ?? 1
+        let bgc = op.attributes.batchGroupCount ?? 1
+        let lhsDil = op.attributes.lhsDilation ?? [1, 1]
+        guard fgc == 1, bgc == 1, lhsDil == [1, 1] else { return false }
+        let M = op.resultType.shape[0] * op.resultType.shape[1] * op.resultType.shape[2]
+        let K = wShape[0] * wShape[1] * inShape[3]
+        let N = op.resultType.shape[3]
+        guard M >= 32, K >= 1, N >= 64, N % 8 == 0 else { return false }
+        let macs = M * K * N
+        return macs <= 500_000_000
     }
 
     /// The pure-codegen (Metal kernel) compile path. Separated from
@@ -289,10 +402,14 @@ public final class Client: @unchecked Sendable {
             throw Self.convertCompilationError(error)
         }
 
-        // Create integrated executor for the compiled executable
+        // Create integrated executor sharing this client's MTLCommandQueue
         let integratedExecutor: IntegratedExecutor
         do {
-            integratedExecutor = try IntegratedExecutor(device: device, executable: compiled)
+            integratedExecutor = try IntegratedExecutor(
+                device: device,
+                commandQueue: executor.commandQueue,
+                executable: compiled
+            )
         } catch let error as IntegratedExecutorError {
             throw Self.convertExecutorError(error)
         }

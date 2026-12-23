@@ -46,6 +46,10 @@ public final class LargeTensorStorage: @unchecked Sendable {
     /// The element type.
     public let elementType: ElementType
 
+    /// Optional buffer cache to recycle `buffer` into on `deinit`.
+    /// Only set when this `LargeTensorStorage` exclusively owns a cache-allocated buffer.
+    private let recycleCache: MetalBufferCache?
+
     /// The number of elements.
     public var count: Int {
         shape.isEmpty ? 1 : shape.reduce(1, *)
@@ -81,12 +85,14 @@ public final class LargeTensorStorage: @unchecked Sendable {
             byteSize = count * elementType.byteSize
         }
 
-        // Use storageModeShared for CPU/GPU access without explicit copy
-        guard let buffer = device.makeBuffer(length: byteSize, options: .storageModeShared) else {
+        // Use storageModeShared via device buffer cache for zero-fault reuse
+        let cache = MetalBufferCache.shared(for: device)
+        guard let buffer = cache.acquire(length: byteSize) else {
             throw LargeTensorError.allocationFailed(size: byteSize)
         }
 
         self.buffer = buffer
+        self.recycleCache = cache
     }
 
     /// Creates storage from Float data, copying directly to GPU buffer.
@@ -105,8 +111,8 @@ public final class LargeTensorStorage: @unchecked Sendable {
         self.elementType = .float32
 
         let byteSize = data.count * MemoryLayout<Float>.stride
-
-        guard let buffer = device.makeBuffer(length: byteSize, options: .storageModeShared) else {
+        let cache = MetalBufferCache.shared(for: device)
+        guard let buffer = cache.acquire(length: byteSize) else {
             throw LargeTensorError.allocationFailed(size: byteSize)
         }
 
@@ -116,6 +122,7 @@ public final class LargeTensorStorage: @unchecked Sendable {
         }
 
         self.buffer = buffer
+        self.recycleCache = cache
     }
 
     /// Creates storage from Int32 data, copying directly to GPU buffer.
@@ -128,8 +135,8 @@ public final class LargeTensorStorage: @unchecked Sendable {
         self.elementType = .int32
 
         let byteSize = data.count * MemoryLayout<Int32>.stride
-
-        guard let buffer = device.makeBuffer(length: byteSize, options: .storageModeShared) else {
+        let cache = MetalBufferCache.shared(for: device)
+        guard let buffer = cache.acquire(length: byteSize) else {
             throw LargeTensorError.allocationFailed(size: byteSize)
         }
 
@@ -138,6 +145,7 @@ public final class LargeTensorStorage: @unchecked Sendable {
         }
 
         self.buffer = buffer
+        self.recycleCache = cache
     }
 
     /// Creates storage from raw bytes, copying directly to GPU buffer.
@@ -157,7 +165,8 @@ public final class LargeTensorStorage: @unchecked Sendable {
         self.shape = shape
         self.elementType = elementType
 
-        guard let buffer = device.makeBuffer(length: bytes.count, options: .storageModeShared) else {
+        let cache = MetalBufferCache.shared(for: device)
+        guard let buffer = cache.acquire(length: bytes.count) else {
             throw LargeTensorError.allocationFailed(size: bytes.count)
         }
 
@@ -166,25 +175,36 @@ public final class LargeTensorStorage: @unchecked Sendable {
         }
 
         self.buffer = buffer
+        self.recycleCache = cache
     }
 
     /// Creates storage wrapping an existing MTLBuffer.
     ///
     /// The buffer is NOT copied - this creates a view over the existing buffer.
-    /// The caller is responsible for ensuring the buffer remains valid.
+    /// When `recycleCache` is provided, ownership transfers to this storage and
+    /// `buffer` is returned to `recycleCache` upon `deinit`.
     ///
     /// - Parameters:
     ///   - buffer: Existing Metal buffer.
     ///   - shape: The tensor shape.
     ///   - elementType: The element type.
+    ///   - recycleCache: Optional cache to recycle `buffer` into on `deinit`.
     public init(
         buffer: MTLBuffer,
         shape: [Int],
-        elementType: ElementType
+        elementType: ElementType,
+        recycleCache: MetalBufferCache? = nil
     ) {
         self.buffer = buffer
         self.shape = shape
         self.elementType = elementType
+        self.recycleCache = recycleCache
+    }
+
+    deinit {
+        if let cache = recycleCache {
+            cache.release(buffer)
+        }
     }
 
     // MARK: - Data Access

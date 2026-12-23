@@ -403,8 +403,11 @@ public final class MetalHLOCompiler: @unchecked Sendable {
     private func compileKernel(_ spec: KernelSpec) throws -> MTLComputePipelineState {
         let isSteel = spec.metalSource.contains("Faithful port of mlx::steel::BlockMMA")
         let isNAX = spec.metalSource.contains("NAX_GEMM_KERNEL")
-        let fastMath = config.codeGeneratorConfig.fastMath || isSteel || isNAX
-        let useMetal4 = spec.metalSource.contains("<MetalPerformancePrimitives/") || isSteel
+        // MLX compiles NAX cooperative-tensor GEMMs with -fno-fast-math; match
+        // that default (allow opt-in with METALHLO_NAX_FASTMATH=1).
+        let naxFastMath = ProcessInfo.processInfo.environment["METALHLO_NAX_FASTMATH"] == "1"
+        let fastMath = isNAX ? naxFastMath : (config.codeGeneratorConfig.fastMath || isSteel)
+        let useMetal4 = spec.metalSource.contains("<MetalPerformancePrimitives/") || isSteel || isNAX
         let pipelineKey = "\(spec.entryPoint)\0\(fastMath)\0\(useMetal4)\0\(spec.sharedMemorySize > 0)\0\(spec.metalSource)"
 
         // Check kernel cache (shared across compilations on the same Client)
@@ -470,15 +473,9 @@ public final class MetalHLOCompiler: @unchecked Sendable {
             pipelineDescriptor.label = spec.entryPoint
         }
 
-        if spec.sharedMemorySize > 0 {
+        if spec.sharedMemorySize > 0 || isNAX {
             pipelineDescriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = true
         }
-
-        // IntegratedExecutor bakes the program into an MTLIndirectCommandBuffer
-        // and re-executes it across train steps; the encoded
-        // MTLComputePipelineState is part of that pre-bake, so every kernel
-        // we compile has to opt in.
-        pipelineDescriptor.supportIndirectCommandBuffers = true
 
         let pipeline: MTLComputePipelineState
         do {

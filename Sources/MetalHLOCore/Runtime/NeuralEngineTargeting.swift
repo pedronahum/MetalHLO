@@ -1152,6 +1152,7 @@ public final class HeterogeneousExecutor: @unchecked Sendable {
     /// partitions go through their own caching path.
     private var compiledPartitionsByIndex: [Int: CompiledPartition] = [:]
     private let compiledPartitionsLock = NSLock()
+    private let profileHet: Bool
 
     private struct CompiledPartition {
         let subFunction: HLOFunction
@@ -1169,6 +1170,7 @@ public final class HeterogeneousExecutor: @unchecked Sendable {
         self.coreMLBridge = ANERuntime.CoreMLBridge()
         self.transferManager = TensorTransferManager(device: metalExecutor.device)
         self.stats = ExecutionStats()
+        self.profileHet = ProcessInfo.processInfo.environment["METALHLO_PROFILE_HET"] == "1"
     }
 
     /// Executes a function using heterogeneous devices.
@@ -1186,7 +1188,7 @@ public final class HeterogeneousExecutor: @unchecked Sendable {
         inputs: [String: BufferStorage]
     ) throws -> HeterogeneousExecutionResult {
         let startTime = DispatchTime.now()
-        let profileHet = ProcessInfo.processInfo.environment["METALHLO_PROFILE_HET"] == "1"
+        let profileHet = self.profileHet
 
         // Partition the function (cached — same function every call).
         let partStart = DispatchTime.now()

@@ -88,11 +88,35 @@ public final class IntegratedExecutor: @unchecked Sendable {
     /// Maps direct output tensor ID -> index into `directOutputEntries`.
     private let directOutputSlotMap: [String: Int]
 
+    /// Device-scoped exact-size MTLBuffer recycling cache.
+    private let bufferCache: MetalBufferCache
+
     /// Cached env-flag: zero-copy fresh output buffers per execute() (default ON).
     private let zeroCopyOutputs: Bool
 
     /// Cached env-flag: always zero full unified slab (diagnostic escape hatch).
     private let alwaysZeroSlab: Bool
+
+    /// Cached env-flags (avoid per-execute ProcessInfo.processInfo.environment dictionary copies).
+    private let freshUnified: Bool
+    private let perOpBarrier: Bool
+    private let debugDispatch: Bool
+    private let profilePerOp: Bool
+    private let profilePerOpMinOps: Int
+    private let pipelineChunk: Int
+    private let dumpDispatchSummary: Bool
+    private let profileGPU: Bool
+
+    /// Precomputed input order & expected byte sizes for flat-array execution.
+    private let inputOrder: [String]
+    private let inputExpectedByteSizes: [Int]
+    private let inputSlotMap: [String: Int]
+
+    /// Precomputed output direct-slot mapping aligned with `executable.outputOrder`.
+    /// When `allOutputsDirectAndUnique` is true, `directOutputBuffers[outputDirectSlots[i]!]`
+    /// is guaranteed to be a freshly allocated, exclusively-owned MTLBuffer for output `i`.
+    private let outputDirectSlots: [Int?]
+    private let allOutputsDirectAndUnique: Bool
 
     // NOTE: an MTLIndirectCommandBuffer migration was attempted here. It
     // *does* run the full program from a single `executeCommandsInBuffer`
@@ -119,10 +143,11 @@ public final class IntegratedExecutor: @unchecked Sendable {
         /// `setBuffer(constantBuffer, offset:)` — constant buffer is fixed at
         /// init time.
         case constant(buffer: MTLBuffer, offset: Int, index: Int)
-        /// `setBuffer(inputs[name], offset:)` — only this one needs a
-        /// per-execute lookup. `name` is the *resolved* (post-view-chain)
-        /// tensor id; `extraOffset` is the view byte offset baked in.
+        /// `setBuffer(inputs[name], offset:)` — resolved to `inputSlot` when
+        /// `name` is in `executable.inputOrder` so the flat-array fast path
+        /// indexes directly into `[MTLBuffer]` with zero dictionary lookups.
         case input(name: String, extraOffset: Int, index: Int)
+        case inputSlot(slot: Int, name: String, extraOffset: Int, index: Int)
         /// `setBuffer(directOutputs[slot], offset:)` — writes or reads a
         /// per-execute direct output buffer with zero slab memcpy.
         case directOutput(slot: Int, extraOffset: Int, index: Int)
@@ -223,19 +248,35 @@ public final class IntegratedExecutor: @unchecked Sendable {
     // MARK: - Initialization
 
     /// Creates an executor for a compiled executable.
+    /// - Parameters:
+    ///   - device: The Metal device.
+    ///   - commandQueue: Optional shared `MTLCommandQueue`. When omitted, a new
+    ///     queue is created on `device`.
+    ///   - executable: The compiled executable.
+    ///   - config: Execution configuration.
     /// - Throws: `IntegratedExecutorError.commandQueueCreationFailed` or `IntegratedExecutorError.bufferAllocationFailed`
-    public init(device: MTLDevice, executable: CompiledExecutable, config: Config = .default) throws {
+    public init(
+        device: MTLDevice,
+        commandQueue: MTLCommandQueue? = nil,
+        executable: CompiledExecutable,
+        config: Config = .default
+    ) throws {
         self.device = device
 
-        guard let commandQueue = device.makeCommandQueue() else {
-            throw IntegratedExecutorError.commandQueueCreationFailed
+        if let sharedQueue = commandQueue {
+            self.commandQueue = sharedQueue
+        } else {
+            guard let createdQueue = device.makeCommandQueue() else {
+                throw IntegratedExecutorError.commandQueueCreationFailed
+            }
+            self.commandQueue = createdQueue
         }
-        self.commandQueue = commandQueue
 
         self.executable = executable
         self.config = config
         self.statistics = ExecutionStatistics()
         self.constantBuffers = executable.constantBuffers
+        self.bufferCache = MetalBufferCache.shared(for: device)
 
         // Pre-allocate unified buffer for ALL intermediate tensors.
         // METALHLO_EXPLICIT_BARRIERS=1 opts into the MLX pattern:
@@ -257,12 +298,24 @@ public final class IntegratedExecutor: @unchecked Sendable {
         // unretained command buffers + explicit sub-buffer memoryBarriers.
         // Opt out with METALHLO_EXPLICIT_BARRIERS=0; also disabled under
         // METALHLO_PROFILE_PER_OP=1 (separate encoder per op).
+        let profilePerOpFlag = env["METALHLO_PROFILE_PER_OP"] == "1"
         let untrackedHazards =
             env["METALHLO_EXPLICIT_BARRIERS"] != "0" &&
-            env["METALHLO_PROFILE_PER_OP"] != "1"
+            !profilePerOpFlag
         let zeroCopyOutputs = env["METALHLO_ZEROCOPY_OUTPUTS"] != "0"
         self.zeroCopyOutputs = zeroCopyOutputs
         self.alwaysZeroSlab = env["METALHLO_ALWAYS_ZERO_SLAB"] == "1"
+        self.freshUnified = env["METALHLO_FRESH_UNIFIED"] == "1"
+        self.perOpBarrier = env["METALHLO_BARRIER_PER_OP"] == "1"
+        self.debugDispatch = env["METALHLO_DEBUG_DISPATCH"] != nil
+        self.profilePerOp = profilePerOpFlag
+        self.profilePerOpMinOps = Int(env["METALHLO_PROFILE_PER_OP_MIN"] ?? "0") ?? 0
+        self.pipelineChunk = {
+            if let raw = env["METALHLO_PIPELINE_CHUNK"], let n = Int(raw) { return n }
+            return 128
+        }()
+        self.dumpDispatchSummary = env["METALHLO_DUMP_DISPATCH_SUMMARY"] != nil
+        self.profileGPU = env["METALHLO_PROFILE_GPU"] == "1"
 
         let unifiedOpts: MTLResourceOptions = untrackedHazards
             ? [.storageModeShared, .hazardTrackingModeUntracked]
@@ -307,6 +360,43 @@ public final class IntegratedExecutor: @unchecked Sendable {
         }
         self.directOutputEntries = directEntries
         self.directOutputSlotMap = directSlotMap
+
+        // Precompute flat input slot mapping and expected byte sizes.
+        let inOrder = executable.inputOrder
+        var inSlotMap: [String: Int] = [:]
+        inSlotMap.reserveCapacity(inOrder.count)
+        var inSizes: [Int] = []
+        inSizes.reserveCapacity(inOrder.count)
+        for (i, name) in inOrder.enumerated() {
+            inSlotMap[name] = i
+            inSizes.append(executable.inputSpecs[name]?.byteSize ?? 0)
+        }
+        self.inputOrder = inOrder
+        self.inputSlotMap = inSlotMap
+        self.inputExpectedByteSizes = inSizes
+
+        // Precompute direct-output slot alignment with `executable.outputOrder`.
+        // `allOutputsDirectAndUnique` is true when every returned output maps to
+        // a distinct direct output slot (not constant, not input passthrough, not aliased).
+        let outOrder = executable.outputOrder
+        var outDirectSlots: [Int?] = []
+        outDirectSlots.reserveCapacity(outOrder.count)
+        var seenDirectSlots = Set<Int>()
+        var allDirectUnique = !outOrder.isEmpty
+        for name in outOrder {
+            if let slot = directSlotMap[name],
+               executable.constantBuffers[name] == nil,
+               inSlotMap[name] == nil,
+               !seenDirectSlots.contains(slot) {
+                outDirectSlots.append(slot)
+                seenDirectSlots.insert(slot)
+            } else {
+                outDirectSlots.append(nil)
+                allDirectUnique = false
+            }
+        }
+        self.outputDirectSlots = outDirectSlots
+        self.allOutputsDirectAndUnique = allDirectUnique
 
         // Build the per-op resolved plan once. Walk every binding through
         // the view chain + memory plan now so the encode hot path skips
@@ -358,6 +448,8 @@ public final class IntegratedExecutor: @unchecked Sendable {
                     if let slot = directSlotMap[baseName] {
                         resolved.append(.directOutput(slot: slot, extraOffset: binding.offset + viewOffset, index: binding.index))
                         recordDirectAccess(slot)
+                    } else if let inSlot = inSlotMap[baseName] {
+                        resolved.append(.inputSlot(slot: inSlot, name: baseName, extraOffset: binding.offset + viewOffset, index: binding.index))
                     } else {
                         resolved.append(.input(name: baseName, extraOffset: binding.offset + viewOffset, index: binding.index))
                     }
@@ -374,6 +466,8 @@ public final class IntegratedExecutor: @unchecked Sendable {
                         let finalOff = off + binding.offset
                         resolved.append(.unified(offset: finalOff, index: binding.index))
                         recordUnifiedRange(finalOff)
+                    } else if let inSlot = inSlotMap[name] {
+                        resolved.append(.inputSlot(slot: inSlot, name: name, extraOffset: binding.offset, index: binding.index))
                     } else {
                         // Direct output without a plan entry — fall back to
                         // the input slot the caller will provide.
@@ -414,15 +508,21 @@ public final class IntegratedExecutor: @unchecked Sendable {
                     rs.addAllocation(buf)
                 }
                 rs.commit()
-                commandQueue.addResidencySet(rs)
+                self.commandQueue.addResidencySet(rs)
                 self.residencySet = rs
             }
         }
 
-        if ProcessInfo.processInfo.environment["METALHLO_DEBUG_BARRIERS"] != nil {
+        if env["METALHLO_DEBUG_BARRIERS"] != nil {
             FileHandle.standardError.write(
                 "[barriers] \(self.barrierBeforeOp.count) / \(planArr.count) ops need explicit barriers\n"
                     .data(using: .utf8)!)
+        }
+    }
+
+    deinit {
+        if #available(macOS 15, *), let rs = residencySet as? MTLResidencySet {
+            commandQueue.removeResidencySet(rs)
         }
     }
 
@@ -535,37 +635,158 @@ public final class IntegratedExecutor: @unchecked Sendable {
 
     private let executeLock = NSLock()
 
-    private func executeImpl(inputs: [String: MTLBuffer]) throws -> ExecutionResult {
+    /// Result of flat-array execution aligned with `executable.outputOrder`.
+    public struct ArrayExecutionResult: @unchecked Sendable {
+        /// Output buffers aligned with `executable.outputOrder` (nil when an
+        /// output is a constant or passthrough resolved by the caller).
+        public let outputs: [MTLBuffer?]
+        /// True when every non-nil entry in `outputs` is a freshly allocated,
+        /// exclusively-owned buffer safe to recycle into `MetalBufferCache`.
+        public let allOutputsExclusivelyOwned: Bool
+        /// Total execution time in milliseconds.
+        public let executionTimeMs: Double
+        /// GPU execution time in milliseconds.
+        public let gpuTimeMs: Double
+    }
+
+    /// Flat-array fast path: executes with inputs ordered by `executable.inputOrder`,
+    /// avoiding per-call `[String: MTLBuffer]` input and output dictionary creation.
+    public func execute(inputBuffers: [MTLBuffer]) throws -> ArrayExecutionResult {
+        executeLock.lock()
+        defer { executeLock.unlock() }
+        return try autoreleasepool {
+            try executeArrayImpl(inputBuffers: inputBuffers)
+        }
+    }
+
+    private func executeArrayImpl(inputBuffers: [MTLBuffer]) throws -> ArrayExecutionResult {
         let startTime = DispatchTime.now()
 
-        // Note: Semaphore removed - Metal command queues handle concurrent submission safely.
-        // Compilation still uses semaphore (in MetalHLOCompiler) but execution doesn't need it.
+        // Validate inputs by flat index (zero dictionary lookups)
+        if config.validateInputs {
+            let expectedCount = inputExpectedByteSizes.count
+            if inputBuffers.count < expectedCount {
+                throw CompiledExecutableError.missingInput(inputOrder[inputBuffers.count])
+            }
+            for i in 0..<expectedCount {
+                let expected = inputExpectedByteSizes[i]
+                let actual = inputBuffers[i].length
+                if actual < expected {
+                    throw CompiledExecutableError.inputTooSmall(
+                        name: inputOrder[i],
+                        expected: expected,
+                        actual: actual
+                    )
+                }
+            }
+        }
+
+        let (directOutputBuffers, gpuTimeMs) = try dispatchAndWait(
+            startTime: startTime,
+            resolveInputSlot: { slot, name in
+                if slot < inputBuffers.count { return inputBuffers[slot] }
+                throw IntegratedExecutorError.missingInput(name)
+            },
+            resolveInputName: { name in
+                if let slot = inputSlotMap[name], slot < inputBuffers.count {
+                    return inputBuffers[slot]
+                }
+                throw IntegratedExecutorError.missingInput(name)
+            }
+        )
+
+        // Ultra-fast path: every output in `outputOrder` is a unique direct
+        // output freshly acquired from `bufferCache` (zero dictionaries, zero copies).
+        if allOutputsDirectAndUnique {
+            var ordered: [MTLBuffer?] = []
+            ordered.reserveCapacity(outputDirectSlots.count)
+            for slot in outputDirectSlots {
+                ordered.append(directOutputBuffers[slot!])
+            }
+            let executionTimeMs = Double(DispatchTime.now().uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000
+            statistics.executionCount += 1
+            statistics.totalExecutionTimeMs += executionTimeMs
+            statistics.lastExecutionTimeMs = executionTimeMs
+            return ArrayExecutionResult(
+                outputs: ordered,
+                allOutputsExclusivelyOwned: zeroCopyOutputs,
+                executionTimeMs: executionTimeMs,
+                gpuTimeMs: gpuTimeMs
+            )
+        }
+
+        // General path: materialize mixed direct / slab / view / passthrough outputs.
+        var inputDict: [String: MTLBuffer] = [:]
+        inputDict.reserveCapacity(inputOrder.count)
+        for (i, name) in inputOrder.enumerated() where i < inputBuffers.count {
+            inputDict[name] = inputBuffers[i]
+        }
+        let dictOutputs = try extractOutputs(inputs: inputDict, directOutputBuffers: directOutputBuffers)
+        var ordered: [MTLBuffer?] = []
+        ordered.reserveCapacity(executable.outputOrder.count)
+        for name in executable.outputOrder {
+            ordered.append(dictOutputs[name])
+        }
+        let executionTimeMs = Double(DispatchTime.now().uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000
+        statistics.executionCount += 1
+        statistics.totalExecutionTimeMs += executionTimeMs
+        statistics.lastExecutionTimeMs = executionTimeMs
+        return ArrayExecutionResult(
+            outputs: ordered,
+            allOutputsExclusivelyOwned: false,
+            executionTimeMs: executionTimeMs,
+            gpuTimeMs: gpuTimeMs
+        )
+    }
+
+    private func executeImpl(inputs: [String: MTLBuffer]) throws -> ExecutionResult {
+        let startTime = DispatchTime.now()
 
         // Validate inputs
         if config.validateInputs {
             try executable.validateInputs(inputs)
         }
 
-        // unifiedBuffer reuse vs fresh-alloc-per-execute.
-        //
-        // The historic prior bug ("BERT cross-call NaN", documented in the
-        // earlier comment) was that reusing the same MTLBuffer across
-        // execute()s left scatter / gather / atomic-add updates from the
-        // previous step visible to the next. Allocating fresh dodged that.
-        //
-        // Since then we've fixed the underlying ops:
-        //   - scatter no longer relies on the bogus in-kernel copy phase
-        //     (commit d25515b)
-        //   - the autoreleasepool wrapper releases the previous
-        //     command-buffer-retained buffer ARC reference per step
-        //   - the memory planner places each tensor at a non-overlapping
-        //     offset so old values never feed a fresh op
-        //
-        // Reusing the persistent buffer + host-memset is cheaper than
-        // allocating + zero-faulting a fresh 24-MB-to-100-MB region per
-        // step. Default to reuse; `METALHLO_FRESH_UNIFIED=1` restores
-        // fresh-per-execute for diagnostics.
-        if ProcessInfo.processInfo.environment["METALHLO_FRESH_UNIFIED"] == "1" {
+        let (directOutputBuffers, gpuTimeMs) = try dispatchAndWait(
+            startTime: startTime,
+            resolveInputSlot: { _, name in
+                guard let buf = inputs[name] else {
+                    throw IntegratedExecutorError.missingInput(name)
+                }
+                return buf
+            },
+            resolveInputName: { name in
+                guard let buf = inputs[name] else {
+                    throw IntegratedExecutorError.missingInput(name)
+                }
+                return buf
+            }
+        )
+
+        // Extract outputs (direct outputs are returned with zero memcpy)
+        let outputs = try extractOutputs(inputs: inputs, directOutputBuffers: directOutputBuffers)
+
+        let executionTimeMs = Double(DispatchTime.now().uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000
+
+        // Update statistics
+        statistics.executionCount += 1
+        statistics.totalExecutionTimeMs += executionTimeMs
+        statistics.lastExecutionTimeMs = executionTimeMs
+
+        return ExecutionResult(
+            outputs: outputs,
+            executionTimeMs: executionTimeMs,
+            gpuTimeMs: gpuTimeMs,
+            kernelTimings: nil
+        )
+    }
+
+    private func dispatchAndWait(
+        startTime: DispatchTime,
+        resolveInputSlot: (Int, String) throws -> MTLBuffer,
+        resolveInputName: (String) throws -> MTLBuffer
+    ) throws -> (directOutputBuffers: [MTLBuffer], gpuTimeMs: Double) {
+        if freshUnified {
             let bufferSize = unifiedBuffer.length
             let opts: MTLResourceOptions = useDispatchOpts
                 ? [.storageModeShared, .hazardTrackingModeUntracked]
@@ -593,14 +814,13 @@ public final class IntegratedExecutor: @unchecked Sendable {
         // command buffers always see valid allocations.
         let directOutputBuffers = try allocateDirectOutputBuffers()
 
-        // Create command buffer. With `useDispatchOpts` (METALHLO_EXPLICIT_
-        // BARRIERS=1) we use `retainedReferences=false` — Metal then skips
-        // per-dispatch atomic retain/release of bound MTLResource objects
-        // (MLX device.cpp:278 — `commandBufferWithUnretainedReferences`).
-        // We're responsible for keeping the resources alive ourselves, which
-        // we already do (constantBuffers / unifiedBuffer / outputBufferPool
-        // are all stored in instance fields; input buffers are kept alive by
-        // the caller dictionary `inputs:` for the duration of execute()).
+        // Fast path for zero-op graphs (e.g. pure reshape-as-view / passthrough /
+        // constant return): no GPU work exists, so skip creating, committing, and
+        // waiting on an empty MTLCommandBuffer (~0.15 ms saved).
+        if resolvedPlanOrdered.isEmpty {
+            return (directOutputBuffers, 0.0)
+        }
+
         func makeConfiguredCommandBuffer() throws -> MTLCommandBuffer {
             let made: MTLCommandBuffer?
             if useDispatchOpts {
@@ -615,18 +835,8 @@ public final class IntegratedExecutor: @unchecked Sendable {
             return cb
         }
 
-        // Mutable so the pipelined path can roll to a fresh command buffer at
-        // each chunk boundary; the tail (commit + wait) operates on the last one.
         var commandBuffer = try makeConfiguredCommandBuffer()
 
-        // Kernel timings for profiling
-        var kernelTimings: [OpID: Double]?
-        if config.enableProfiling {
-            kernelTimings = [:]
-        }
-
-        // Create an encoder for the first chunk (the pipelined path opens a new
-        // one per chunk; the single-buffer path keeps using this one).
         guard let firstEncoder = commandBuffer.makeComputeCommandEncoder() else {
             throw IntegratedExecutorError.encoderCreationFailed
         }
@@ -635,34 +845,16 @@ public final class IntegratedExecutor: @unchecked Sendable {
             encoder.label = label
         }
 
-        // Direct per-op encode using the cached binding plan. Each op's
-        // dispatch is issued onto the (.serial-by-default) compute encoder,
-        // which gives the GPU the inter-op ordering it needs without any
-        // explicit barriers. The matching .resolvedPlanOrdered cache means
-        // every step avoids the StableHLO view-chain walk and the three
-        // Dictionary lookups (pipelines / dispatches / bindings) per op.
-        let perOpBarrier = ProcessInfo.processInfo.environment["METALHLO_BARRIER_PER_OP"] == "1"
-        // Explicit barriers match `useDispatchOpts` (untracked unified buffer).
+        let perOpBarrier = self.perOpBarrier
         let useExplicitBarriers = useDispatchOpts
         let barrierSet = barrierBeforeOp
-        let debugDispatch = ProcessInfo.processInfo.environment["METALHLO_DEBUG_DISPATCH"] != nil
+        let debugDispatch = self.debugDispatch
         let unified = unifiedBuffer
         let plan = resolvedPlanOrdered
         let lastIdx = plan.count - 1
         var lastPipeline: MTLComputePipelineState? = nil
 
-        // METALHLO_PROFILE_PER_OP=1 — measure each op's GPU time by giving it
-        // its own compute pass with start/end timestamp sampling. AGX GPUs
-        // don't support encoder-level `sampleCounters` at .atDispatchBoundary,
-        // so we use pass-boundary sampling (.atStageBoundary) instead. This
-        // adds encoder-creation overhead per op (~30 us), so DON'T trust
-        // absolute times — but the *relative* distribution across pipeline
-        // labels is the ground truth for "where does the GPU spend its time".
-        let profilePerOp = ProcessInfo.processInfo.environment["METALHLO_PROFILE_PER_OP"] == "1"
-        // AGX's counter sample buffer caps at 4096 samples = 2048 ops per
-        // buffer. The train_step has ~2300 ops, so split into chunks and use
-        // multiple buffers in parallel — buffer i covers ops
-        // [i*opsPerChunk, (i+1)*opsPerChunk).
+        let profilePerOp = self.profilePerOp
         let opsPerChunk = 1024
         var perOpSampleBuffers: [MTLCounterSampleBuffer] = []
         if profilePerOp && plan.count > 0,
@@ -686,30 +878,12 @@ public final class IntegratedExecutor: @unchecked Sendable {
         }
         let perOpProfilingActive = !perOpSampleBuffers.isEmpty
         if perOpProfilingActive {
-            // Close the long-lived encoder; we'll open one fresh pass per op.
             encoder.endEncoding()
         }
 
-        // Encode/GPU overlap: instead of encoding all ~900 kernels into one
-        // command buffer and committing once (the GPU sits idle for the whole
-        // ~8 ms CPU encode), split the encode across several command buffers and
-        // commit each as it fills. Committed buffers on the same queue execute
-        // in order and are memory-coherent with each other, so the GPU starts on
-        // chunk 0 while the CPU encodes chunk 1 — no explicit cross-buffer
-        // barrier needed (the buffer boundary is itself a full sync point).
-        // Disabled while per-op profiling (its counter sample buffers are tied to
-        // a single command buffer). METALHLO_PIPELINE_CHUNK=0 disables; tune via
-        // the same env var.
-        let pipelineChunk: Int = {
-            if perOpProfilingActive { return 0 }
-            if let raw = ProcessInfo.processInfo.environment["METALHLO_PIPELINE_CHUNK"],
-               let n = Int(raw) { return n }
-            return 128
-        }()
+        let pipelineChunk = perOpProfilingActive ? 0 : self.pipelineChunk
         let pipelined = pipelineChunk > 0 && plan.count > pipelineChunk
 
-        // Encodes a single op into the given encoder. Shared by the single-buffer,
-        // pipelined, and per-op-profiling paths.
         func encodeOneOp(_ i: Int, into opEncoder: MTLComputeCommandEncoder,
                          _ lastPipeline: inout MTLComputePipelineState?) throws {
             if useExplicitBarriers && !perOpProfilingActive && barrierSet.contains(i) {
@@ -729,10 +903,11 @@ public final class IntegratedExecutor: @unchecked Sendable {
                     opEncoder.setBuffer(unified, offset: offset, index: index)
                 case .constant(let buffer, let offset, let index):
                     opEncoder.setBuffer(buffer, offset: offset, index: index)
+                case .inputSlot(let slot, let name, let extraOffset, let index):
+                    let inputBuffer = try resolveInputSlot(slot, name)
+                    opEncoder.setBuffer(inputBuffer, offset: extraOffset, index: index)
                 case .input(let name, let extraOffset, let index):
-                    guard let inputBuffer = inputs[name] else {
-                        throw IntegratedExecutorError.missingInput(name)
-                    }
+                    let inputBuffer = try resolveInputName(name)
                     opEncoder.setBuffer(inputBuffer, offset: extraOffset, index: index)
                 case .directOutput(let slot, let extraOffset, let index):
                     opEncoder.setBuffer(directOutputBuffers[slot], offset: extraOffset, index: index)
@@ -768,29 +943,17 @@ public final class IntegratedExecutor: @unchecked Sendable {
             }
         }
 
-        // A mid-loop throw (e.g. a missing input/constant binding from a
-        // miscompiled op) must NOT leave a live command encoder: Metal aborts
-        // the whole process ("encoder released without endEncoding") when an
-        // unended encoder is deallocated. Track the currently-open encoder and
-        // end it on every exit path so the error propagates as a clean Swift
-        // throw instead of a SIGABRT.
         var openEncoder: MTLComputeCommandEncoder? = perOpProfilingActive ? nil : encoder
         var lastCommittedChunk: MTLCommandBuffer? = nil
         var finalCompleted = false
         defer {
             openEncoder?.endEncoding()
-            // If we exit early via throw after committing an earlier pipelined
-            // chunk, wait for that chunk to finish before releasing local
-            // directOutputBuffers / inputs (required for unretained CBs).
             if !finalCompleted, let committed = lastCommittedChunk {
                 committed.waitUntilCompleted()
             }
         }
 
         for i in 0..<plan.count {
-            // Per-op encoder path when profiling is on — gives one sample
-            // pair per dispatch. Otherwise we keep the original single-encoder
-            // hot path (the `encoder` opened above).
             if perOpProfilingActive {
                 let chunkIdx = i / opsPerChunk
                 let localIdx = i % opsPerChunk
@@ -804,7 +967,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
                     throw IntegratedExecutorError.encoderCreationFailed
                 }
                 openEncoder = e
-                lastPipeline = nil  // fresh encoder — must rebind
+                lastPipeline = nil
                 try encodeOneOp(i, into: e, &lastPipeline)
                 e.endEncoding()
                 openEncoder = nil
@@ -813,10 +976,6 @@ public final class IntegratedExecutor: @unchecked Sendable {
 
             try encodeOneOp(i, into: encoder, &lastPipeline)
 
-            // Pipelined path: at each chunk boundary close + commit the current
-            // command buffer so the GPU can start on it, then roll to a fresh
-            // buffer/encoder for the next chunk. The final chunk is left open and
-            // committed by the tail below.
             if pipelined && (i + 1) % pipelineChunk == 0 && (i + 1) < plan.count {
                 encoder.endEncoding()
                 openEncoder = nil
@@ -836,17 +995,16 @@ public final class IntegratedExecutor: @unchecked Sendable {
                 if let label = config.debugLabel { nextEncoder.label = label }
                 encoder = nextEncoder
                 openEncoder = nextEncoder
-                lastPipeline = nil  // fresh encoder — must rebind
+                lastPipeline = nil
             }
         }
-        _ = kernelTimings  // not used in the fast path — kept for executeAsync caller
 
         if !perOpProfilingActive {
             encoder.endEncoding()
             openEncoder = nil
         }
 
-        if ProcessInfo.processInfo.environment["METALHLO_DUMP_DISPATCH_SUMMARY"] != nil {
+        if dumpDispatchSummary {
             var byPipeline: [String: (count: Int, threads: Int)] = [:]
             for opID in executable.executionOrder {
                 let pipeline = executable.pipelines[opID]
@@ -863,42 +1021,21 @@ public final class IntegratedExecutor: @unchecked Sendable {
             }
         }
 
-        // Execute
         commandBuffer.commit()
 
-        // extractOutputs() below reads unifiedBuffer on the host
-        // (via memcpy), and the next call's memset(unifiedBuffer, ...)
-        // mutates it from the host. Both require GPU writes to have
-        // completed first. The synchronous path already waited; the
-        // async path was missing this wait, which allowed the next
-        // call's memset to race still-running kernels mid-flight. Wait
-        // unconditionally — the async path no longer hides latency but
-        // it is now correct (#18 BERT cross-call NaN context).
         var gpuTimeMs: Double = 0
         commandBuffer.waitUntilCompleted()
         finalCompleted = true
         if config.synchronous {
             gpuTimeMs = Double(DispatchTime.now().uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000
         }
-        if ProcessInfo.processInfo.environment["METALHLO_PROFILE_GPU"] == "1" {
-            // GPUStartTime / GPUEndTime are wall-clock seconds — only the GPU
-            // execution slice between commit and completion, no CPU dispatch.
+        if profileGPU {
             let gpuOnly = (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * 1000.0
             FileHandle.standardError.write(String(format: "[gpu_time] ops=%d wall=%.2fms gpu=%.2fms\n",
                 executable.executionOrder.count, gpuTimeMs, gpuOnly).data(using: .utf8)!)
         }
         if perOpProfilingActive {
-            // Counter samples are GPU timestamps in implementation-defined
-            // ticks. Calibrate the tick↔seconds ratio from the command
-            // buffer's gpuStartTime/gpuEndTime — the first sample's start
-            // and the last sample's end straddle (approximately) the same
-            // wall interval. Avoids hard-coding mach_timebase_info.
-            //
-            // METALHLO_PROFILE_PER_OP_MIN=N skips the dump for programs with
-            // fewer than N ops, so init / PRNG / Adam programs don't drown
-            // out the train_step in the output.
-            let minOpsForDump = Int(ProcessInfo.processInfo.environment["METALHLO_PROFILE_PER_OP_MIN"] ?? "0") ?? 0
-            // Concatenate samples across chunks.
+            let minOpsForDump = self.profilePerOpMinOps
             var timestamps: [UInt64] = []
             timestamps.reserveCapacity(plan.count * 2)
             for (chunk, buf) in perOpSampleBuffers.enumerated() {
@@ -923,18 +1060,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
                 var byKind: [String: (count: Int, totalMs: Double)] = [:]
                 for i in 0..<plan.count {
                     var label = plan[i].pipeline.label ?? "<unlabelled>"
-                    // Metal dedups MTLComputePipelineState by source code, so
-                    // multiple matmul ops with different M/N/K but the same
-                    // generated kernel source share one pipeline (and label).
-                    // The dispatch grid encodes the shape variant (gridSize
-                    // scales with M/N/batch), so we tack it on for matmul
-                    // entries to get a per-shape breakdown.
                     if label.hasPrefix("kernel_matmul") {
-                        // Matmul M/N/K live in scalar bindings 3/4/5 and
-                        // batchCount (if any) in 6. Reading them lets the
-                        // per-shape breakdown distinguish ops that share a
-                        // pipeline (same Metal source) but have different
-                        // contracting-dim sizes.
                         var m: UInt32 = 0, n: UInt32 = 0, k: UInt32 = 0, b: UInt32 = 1
                         for binding in plan[i].bindings {
                             if case let .scalar(value, index) = binding {
@@ -973,23 +1099,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
         if let error = commandBuffer.error {
             throw IntegratedExecutorError.executionFailed(error.localizedDescription)
         }
-
-        // Extract outputs (direct outputs are returned with zero memcpy)
-        let outputs = try extractOutputs(inputs: inputs, directOutputBuffers: directOutputBuffers)
-
-        let executionTimeMs = Double(DispatchTime.now().uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000
-
-        // Update statistics
-        statistics.executionCount += 1
-        statistics.totalExecutionTimeMs += executionTimeMs
-        statistics.lastExecutionTimeMs = executionTimeMs
-
-        return ExecutionResult(
-            outputs: outputs,
-            executionTimeMs: executionTimeMs,
-            gpuTimeMs: gpuTimeMs,
-            kernelTimings: kernelTimings
-        )
+        return (directOutputBuffers, gpuTimeMs)
     }
 
     /// Executes asynchronously, returning immediately.
@@ -1297,7 +1407,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
             if pooled, let pool = outputBufferPool, let acquired = pool.acquire(entry.name) {
                 buffers.append(acquired)
             } else {
-                guard let newBuf = device.makeBuffer(length: entry.byteSize, options: .storageModeShared) else {
+                guard let newBuf = bufferCache.acquire(length: entry.byteSize) else {
                     throw IntegratedExecutorError.bufferAllocationFailed(size: entry.byteSize)
                 }
                 if let dbg = config.debugLabel { newBuf.label = "\(dbg)_output_\(entry.name)" }
@@ -1377,7 +1487,7 @@ public final class IntegratedExecutor: @unchecked Sendable {
             if pooled, let pool = outputBufferPool, let acquired = pool.acquire(label) {
                 return acquired
             }
-            guard let newBuffer = device.makeBuffer(length: max(size, 1), options: .storageModeShared) else {
+            guard let newBuffer = bufferCache.acquire(length: max(size, 1)) else {
                 allocFailed.set()
                 return nil
             }

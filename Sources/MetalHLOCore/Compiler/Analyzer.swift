@@ -1975,7 +1975,7 @@ public final class Analyzer: @unchecked Sendable {
                   mmOp.resultType.shape.count == 2 else { return nil }
             let M = mmOp.resultType.shape[0]
             let N = mmOp.resultType.shape[1]
-            guard M >= 32, N >= 32 else { return nil }
+            guard M >= 32, N >= 1 else { return nil }
             if mmOp.kind == .dotGeneral {
                 if let dn = mmOp.attributes.dotDimensionNumbers {
                     guard dn.lhsBatchingDimensions.isEmpty,

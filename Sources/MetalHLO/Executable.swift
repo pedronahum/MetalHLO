@@ -43,6 +43,21 @@ public final class Executable: @unchecked Sendable {
 
     private let backend: Backend
 
+    /// Cached environment flags (read once at init instead of copying the
+    /// process environment dictionary on every execute()).
+    private let profileExec: Bool
+    private let zeroCopyOutputs: Bool
+
+    /// Precomputed output types & narrow/f64 boundary check so execute() avoids
+    /// rebuilding `outputTypes` on every call.
+    private let cachedComputedOutputTypes: [TensorType]
+    private var cachedOutputTypes: [TensorType]
+    private var cachedHasNarrowOrF64Outputs: Bool
+
+    /// Precomputed integrated-backend output specs in signature order + cache handle.
+    private let integratedOutputSpecs: [TensorSpec?]
+    private let integratedBufferCache: MetalBufferCache?
+
     /// The number of input arguments expected.
     public var inputCount: Int {
         switch backend {
@@ -140,16 +155,60 @@ public final class Executable: @unchecked Sendable {
     /// Internal initializer for MPSGraph-based execution.
     internal init(compiled: CompiledGraph, executor: MetalExecutor) {
         self.backend = .mpsGraph(compiled, executor)
+        let env = ProcessInfo.processInfo.environment
+        self.profileExec = env["METALHLO_PROFILE_EXEC"] == "1"
+        self.zeroCopyOutputs = env["METALHLO_ZEROCOPY_OUTPUTS"] != "0"
+        let computed = compiled.outputTypes.map { coreType in
+            TensorType(
+                shape: coreType.shape,
+                elementType: ElementType.fromCoreType(coreType.elementType)
+            )
+        }
+        self.cachedComputedOutputTypes = computed
+        self.cachedOutputTypes = computed
+        self.cachedHasNarrowOrF64Outputs = computed.contains { $0.elementType == .float64 || $0.elementType == .float8E4M3FN }
+        self.integratedOutputSpecs = []
+        self.integratedBufferCache = nil
     }
 
     /// Internal initializer for integrated (optimized) execution.
     internal init(compiled: CompiledExecutable, executor: IntegratedExecutor) {
         self.backend = .integrated(compiled, executor)
+        let env = ProcessInfo.processInfo.environment
+        self.profileExec = env["METALHLO_PROFILE_EXEC"] == "1"
+        let zc = env["METALHLO_ZEROCOPY_OUTPUTS"] != "0"
+        self.zeroCopyOutputs = zc
+        let specs = compiled.outputOrder.map { compiled.outputSpecs[$0] }
+        let computed = specs.compactMap { $0 }.map { spec in
+            TensorType(
+                shape: spec.shape,
+                elementType: ElementType.fromCoreType(spec.elementType)
+            )
+        }
+        self.cachedComputedOutputTypes = computed
+        self.cachedOutputTypes = computed
+        self.cachedHasNarrowOrF64Outputs = computed.contains { $0.elementType == .float64 || $0.elementType == .float8E4M3FN }
+        self.integratedOutputSpecs = specs
+        self.integratedBufferCache = zc ? MetalBufferCache.shared(for: executor.device) : nil
     }
 
     /// Internal initializer for heterogeneous GPU+ANE execution.
     internal init(function: HLOFunction, executor: HeterogeneousExecutor) {
         self.backend = .heterogeneous(function, executor)
+        let env = ProcessInfo.processInfo.environment
+        self.profileExec = env["METALHLO_PROFILE_EXEC"] == "1"
+        self.zeroCopyOutputs = env["METALHLO_ZEROCOPY_OUTPUTS"] != "0"
+        let computed = function.outputTypes.map { coreType in
+            TensorType(
+                shape: coreType.shape,
+                elementType: ElementType.fromCoreType(coreType.elementType)
+            )
+        }
+        self.cachedComputedOutputTypes = computed
+        self.cachedOutputTypes = computed
+        self.cachedHasNarrowOrF64Outputs = computed.contains { $0.elementType == .float64 || $0.elementType == .float8E4M3FN }
+        self.integratedOutputSpecs = []
+        self.integratedBufferCache = nil
     }
 
     // MARK: - Execution
@@ -178,7 +237,21 @@ public final class Executable: @unchecked Sendable {
     /// Main's results declared f8E4M3FN, by position (nil elsewhere). The
     /// program computes them as f32 (NarrowFloatLegalization); they are
     /// encoded to one byte per element on the way out.
-    internal var narrowOutputTypes: [ElementType?] = []
+    internal var narrowOutputTypes: [ElementType?] = [] {
+        didSet {
+            if narrowOutputTypes.contains(where: { $0 != nil }) {
+                cachedOutputTypes = cachedComputedOutputTypes.enumerated().map { i, t in
+                    i < narrowOutputTypes.count && narrowOutputTypes[i] != nil
+                        ? TensorType(shape: t.shape, elementType: narrowOutputTypes[i]!) : t
+                }
+            } else {
+                cachedOutputTypes = cachedComputedOutputTypes
+            }
+            cachedHasNarrowOrF64Outputs = cachedOutputTypes.contains {
+                $0.elementType == .float64 || $0.elementType == .float8E4M3FN
+            }
+        }
+    }
 
     /// Executors compute f64 as f32 (Metal has no double); callers' f64 buffers
     /// hold 8-byte doubles. Narrow f64 inputs on the way in, and decode
@@ -198,9 +271,8 @@ public final class Executable: @unchecked Sendable {
     /// ...and widen every output the program declares f64, and encode the
     /// declared f8E4M3FN ones, on the way out.
     private func float64FromExecutor(_ outputs: [Buffer]) throws -> [Buffer] {
-        let declared = outputTypes
-        guard declared.contains(where: { $0.elementType == .float64 || $0.elementType == .float8E4M3FN })
-        else { return outputs }
+        guard cachedHasNarrowOrF64Outputs else { return outputs }
+        let declared = cachedOutputTypes
         return try outputs.enumerated().map { i, out in
             guard i < declared.count else { return out }
             switch declared[i].elementType {
@@ -287,13 +359,13 @@ public final class Executable: @unchecked Sendable {
         _ inputs: [Buffer],
         executor: IntegratedExecutor
     ) throws -> [Buffer] {
-        let prof = ProcessInfo.processInfo.environment["METALHLO_PROFILE_EXEC"] == "1"
+        let prof = profileExec
         let t0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-        let metalInputs = buildMetalInputs(inputs, executable: executor.executable, device: executor.device)
+        let metalInputs = buildMetalInputArray(inputs, executable: executor.executable, device: executor.device)
         let t1 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-        let result: ExecutionResult
+        let result: IntegratedExecutor.ArrayExecutionResult
         do {
-            result = try executor.execute(inputs: metalInputs)
+            result = try executor.execute(inputBuffers: metalInputs)
         } catch let error as IntegratedExecutorError {
             throw Self.convertIntegratedError(error)
         }
@@ -311,10 +383,10 @@ public final class Executable: @unchecked Sendable {
         _ inputs: [Buffer],
         executor: IntegratedExecutor
     ) throws -> ([Buffer], ExecutionTiming) {
-        let metalInputs = buildMetalInputs(inputs, executable: executor.executable, device: executor.device)
-        let result: ExecutionResult
+        let metalInputs = buildMetalInputArray(inputs, executable: executor.executable, device: executor.device)
+        let result: IntegratedExecutor.ArrayExecutionResult
         do {
-            result = try executor.execute(inputs: metalInputs)
+            result = try executor.execute(inputBuffers: metalInputs)
         } catch let error as IntegratedExecutorError {
             throw Self.convertIntegratedError(error)
         }
@@ -327,71 +399,111 @@ public final class Executable: @unchecked Sendable {
         return (buffers, timing)
     }
 
-    private func buildMetalInputs(_ inputs: [Buffer], executable: CompiledExecutable, device: MTLDevice) -> [String: MTLBuffer] {
-        var metalInputs: [String: MTLBuffer] = [:]
-        // Use inputOrder to preserve function signature order (not alphabetical)
-        let inputNames = executable.inputOrder
+    private func buildMetalInputArray(_ inputs: [Buffer], executable: CompiledExecutable, device: MTLDevice) -> [MTLBuffer] {
+        let count = min(executable.inputOrder.count, inputs.count)
+        var metalInputs: [MTLBuffer] = []
+        metalInputs.reserveCapacity(count)
 
-        for (index, name) in inputNames.enumerated() where index < inputs.count {
+        for index in 0..<count {
             let storage = inputs[index].storage
-            // Zero-copy fast path: BufferStorage already wraps an MTLBuffer.
-            // Avoids `storage.toData()` + `device.makeBuffer(bytes:)` which would
-            // memcpy the input twice — a real problem when an op takes a large
-            // tensor as input (e.g. `jit_dynamic_slice` on the full preloaded
-            // CIFAR-10 dataset = 600 MB copied twice, ~80 ms per step).
             if let buffer = storage.metalBuffer {
-                metalInputs[name] = buffer
+                metalInputs.append(buffer)
                 continue
             }
-            // Slow path: small tensors stored as `.data` — copy once into a new
-            // shared MTLBuffer. (Acceptable: small tensors are by construction
-            // well under the LargeTensorStorage threshold.)
             let data = (try? storage.toData()) ?? Data()
             if let buffer = device.makeBuffer(bytes: (data as NSData).bytes, length: data.count, options: .storageModeShared) {
-                metalInputs[name] = buffer
+                metalInputs.append(buffer)
             }
         }
         return metalInputs
     }
 
     private func buildOutputBuffers(
-        from result: ExecutionResult, executor: IntegratedExecutor, inputs: [Buffer]
+        from result: IntegratedExecutor.ArrayExecutionResult, executor: IntegratedExecutor, inputs: [Buffer]
     ) throws -> [Buffer] {
         let device = executor.device
-        // Use outputOrder to preserve function signature order (not alphabetical)
+        let zeroCopy = zeroCopyOutputs
+        let bufferCache = integratedBufferCache
+
+        // Ultra-fast path: every output is a freshly allocated, exclusively-owned
+        // direct output buffer — zero Dictionary, Set, or ObjectIdentifier hashing.
+        if zeroCopy && result.allOutputsExclusivelyOwned {
+            var buffers: [Buffer] = []
+            buffers.reserveCapacity(result.outputs.count)
+            for i in 0..<result.outputs.count {
+                guard let metalBuffer = result.outputs[i],
+                      let spec = integratedOutputSpecs[i] else {
+                    throw MetalHLOError.executionFailed("output \(executor.executable.outputOrder[i]) was not produced")
+                }
+                let large = LargeTensorStorage(
+                    buffer: metalBuffer,
+                    shape: spec.shape,
+                    elementType: spec.elementType,
+                    recycleCache: bufferCache
+                )
+                buffers.append(Buffer(storage: BufferStorage(largeTensor: large, device: device)))
+            }
+            return buffers
+        }
+
         let outputNames = executor.executable.outputOrder
-        // Zero-copy output handoff (default; METALHLO_ZEROCOPY_OUTPUTS=0 to
-        // disable). The executor allocates a FRESH owned buffer per output in
-        // this mode (extractOutputs bypasses its reuse pool), so we can wrap it
-        // directly instead of the old Data → new-buffer double-copy. For
-        // training, outputs are the updated params + optimizer state (~130 MB),
-        // so the double-copy was ~17 ms/step — the dominant host overhead.
-        let zeroCopy = ProcessInfo.processInfo.environment["METALHLO_ZEROCOPY_OUTPUTS"] != "0"
-        return try outputNames.map { name -> Buffer in
-            guard let metalBuffer = result.outputs[name] ?? executor.executable.constantBuffers[name],
-                  let spec = executor.executable.outputSpecs[name] else {
-                // No kernel writes an output the function returns straight
-                // from its arguments: hand that argument back.
-                if let i = executor.executable.inputOrder.firstIndex(of: name), i < inputs.count {
-                    return inputs[i]
+        // Only attach `recycleCache` to an output buffer when it is exclusively
+        // owned by this single returned `Buffer` (not an input passthrough, not
+        // a precompiled constant buffer, and not aliased across multiple return
+        // slots like `return %0, %0`).
+        var bufferUseCounts: [ObjectIdentifier: Int] = [:]
+        var nonRecyclableIDs = Set<ObjectIdentifier>()
+        if zeroCopy {
+            for input in inputs {
+                if let mb = input.storage.metalBuffer {
+                    nonRecyclableIDs.insert(ObjectIdentifier(mb))
+                }
+            }
+            for (_, cb) in executor.executable.constantBuffers {
+                nonRecyclableIDs.insert(ObjectIdentifier(cb))
+            }
+            for mb in result.outputs {
+                if let mb {
+                    bufferUseCounts[ObjectIdentifier(mb), default: 0] += 1
+                }
+            }
+        }
+
+        var buffers: [Buffer] = []
+        buffers.reserveCapacity(outputNames.count)
+        for (i, name) in outputNames.enumerated() {
+            let produced = i < result.outputs.count ? result.outputs[i] : nil
+            guard let metalBuffer = produced ?? executor.executable.constantBuffers[name],
+                  let spec = integratedOutputSpecs[i] ?? executor.executable.outputSpecs[name] else {
+                if let inIdx = executor.executable.inputOrder.firstIndex(of: name), inIdx < inputs.count {
+                    buffers.append(inputs[inIdx])
+                    continue
                 }
                 throw MetalHLOError.executionFailed("output \(name) was not produced")
             }
             if zeroCopy {
+                let objID = ObjectIdentifier(metalBuffer)
+                let canRecycle = !nonRecyclableIDs.contains(objID) && (bufferUseCounts[objID] == 1)
                 let large = LargeTensorStorage(
-                    buffer: metalBuffer, shape: spec.shape, elementType: spec.elementType)
-                return Buffer(storage: BufferStorage(largeTensor: large, device: device))
+                    buffer: metalBuffer,
+                    shape: spec.shape,
+                    elementType: spec.elementType,
+                    recycleCache: canRecycle ? bufferCache : nil
+                )
+                buffers.append(Buffer(storage: BufferStorage(largeTensor: large, device: device)))
+            } else {
+                let byteCount = metalBuffer.length
+                let data = Data(bytes: metalBuffer.contents(), count: byteCount)
+                let storage = try BufferStorage(
+                    bytes: data,
+                    shape: spec.shape,
+                    elementType: spec.elementType,
+                    device: device
+                )
+                buffers.append(Buffer(storage: storage))
             }
-            let byteCount = metalBuffer.length
-            let data = Data(bytes: metalBuffer.contents(), count: byteCount)
-            let storage = try BufferStorage(
-                bytes: data,
-                shape: spec.shape,
-                elementType: spec.elementType,
-                device: device
-            )
-            return Buffer(storage: storage)
         }
+        return buffers
     }
 
     // MARK: - Heterogeneous Execution

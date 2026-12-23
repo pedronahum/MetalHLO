@@ -208,6 +208,10 @@ public struct TuningConfig: Sendable, Hashable {
     /// nil = no swizzle (legacy behaviour).
     public var swizzleLog: Int?
 
+    /// Optional explicit 3D threadgroup dimensions (e.g. (32, wn, wm) for NAX GEMM).
+    /// When set, overrides the 1D (blockSize, 1, 1) threadgroup shape.
+    public var threadgroupDims: (Int, Int, Int)?
+
     public init(
         tileM: Int? = nil,
         tileN: Int? = nil,
@@ -224,7 +228,8 @@ public struct TuningConfig: Sendable, Hashable {
         simdPerOutputNWrites: Int = 1,
         useGEMV: Bool = false,
         gemvNWrites: Int = 1,
-        swizzleLog: Int? = nil
+        swizzleLog: Int? = nil,
+        threadgroupDims: (Int, Int, Int)? = nil
     ) {
         self.tileM = tileM
         self.tileN = tileN
@@ -242,6 +247,51 @@ public struct TuningConfig: Sendable, Hashable {
         self.useGEMV = useGEMV
         self.gemvNWrites = gemvNWrites
         self.swizzleLog = swizzleLog
+        self.threadgroupDims = threadgroupDims
+    }
+
+    public static func == (lhs: TuningConfig, rhs: TuningConfig) -> Bool {
+        lhs.tileM == rhs.tileM &&
+        lhs.tileN == rhs.tileN &&
+        lhs.tileK == rhs.tileK &&
+        lhs.blockSize == rhs.blockSize &&
+        lhs.useSharedMemory == rhs.useSharedMemory &&
+        lhs.useSIMDGroups == rhs.useSIMDGroups &&
+        lhs.unrollFactor == rhs.unrollFactor &&
+        lhs.elementsPerThread == rhs.elementsPerThread &&
+        lhs.useRowReduction == rhs.useRowReduction &&
+        lhs.useColumnReduction == rhs.useColumnReduction &&
+        lhs.useCoalescedColumnReduction == rhs.useCoalescedColumnReduction &&
+        lhs.useSIMDPerOutputReduction == rhs.useSIMDPerOutputReduction &&
+        lhs.simdPerOutputNWrites == rhs.simdPerOutputNWrites &&
+        lhs.useGEMV == rhs.useGEMV &&
+        lhs.gemvNWrites == rhs.gemvNWrites &&
+        lhs.swizzleLog == rhs.swizzleLog &&
+        lhs.threadgroupDims?.0 == rhs.threadgroupDims?.0 &&
+        lhs.threadgroupDims?.1 == rhs.threadgroupDims?.1 &&
+        lhs.threadgroupDims?.2 == rhs.threadgroupDims?.2
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(tileM)
+        hasher.combine(tileN)
+        hasher.combine(tileK)
+        hasher.combine(blockSize)
+        hasher.combine(useSharedMemory)
+        hasher.combine(useSIMDGroups)
+        hasher.combine(unrollFactor)
+        hasher.combine(elementsPerThread)
+        hasher.combine(useRowReduction)
+        hasher.combine(useColumnReduction)
+        hasher.combine(useCoalescedColumnReduction)
+        hasher.combine(useSIMDPerOutputReduction)
+        hasher.combine(simdPerOutputNWrites)
+        hasher.combine(useGEMV)
+        hasher.combine(gemvNWrites)
+        hasher.combine(swizzleLog)
+        hasher.combine(threadgroupDims?.0)
+        hasher.combine(threadgroupDims?.1)
+        hasher.combine(threadgroupDims?.2)
     }
 
     /// Default tuning for small operations.

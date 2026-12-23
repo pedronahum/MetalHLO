@@ -153,14 +153,17 @@ public final class MPSGraphCompiler {
             compilationDescriptor: nil
         )
 
+        let inTypes = function.inputs.map { $0.type }
         return CompiledGraph(
             executable: executable,
             graph: graph,
             inputTensors: inputTensors,
             outputTensors: outputTensors,
-            inputTypes: function.inputs.map { $0.type },
+            inputTypes: inTypes,
             outputTypes: function.outputTypes,
             device: device,
+            cachedInputNSShapes: inTypes.map { $0.shape.map { NSNumber(value: $0) } },
+            cachedInputMPSDataTypes: inTypes.map { $0.elementType.mpsDataType },
             flashAttentionShortcut: flashShortcut,
             elementwiseShortcut: elementwiseShortcut,
             embeddedAttentionSplit: embeddedAttentionSplit
@@ -299,14 +302,17 @@ public final class MPSGraphCompiler {
             compilationDescriptor: nil
         )
 
+        let inTypes = function.inputs.map { $0.type }
         var compiled = CompiledGraph(
             executable: executable,
             graph: graph,
             inputTensors: inputTensors,
             outputTensors: [dummyOutput],
-            inputTypes: function.inputs.map { $0.type },
+            inputTypes: inTypes,
             outputTypes: function.outputTypes,
             device: device,
+            cachedInputNSShapes: inTypes.map { $0.shape.map { NSNumber(value: $0) } },
+            cachedInputMPSDataTypes: inTypes.map { $0.elementType.mpsDataType },
             flashAttentionShortcut: nil,
             elementwiseShortcut: nil,
             embeddedAttentionSplit: nil
@@ -5964,6 +5970,11 @@ public struct CompiledGraph: @unchecked Sendable {
 
     /// The Metal device.
     public let device: MTLDevice
+
+    /// Pre-boxed NSNumber input shapes and MPSDataTypes so MetalExecutor.execute
+    /// avoids per-call ObjC NSNumber allocations and dictionary lookups.
+    public let cachedInputNSShapes: [[NSNumber]]
+    public let cachedInputMPSDataTypes: [MPSDataType]
 
     /// If non-nil, the function is a single attention op with direct function inputs.
     /// MetalExecutor will bypass MPSGraph and run FlashAttentionTiledKernel directly.

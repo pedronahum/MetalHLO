@@ -26,8 +26,11 @@ public final class MetalExecutor: @unchecked Sendable {
     /// The Metal device.
     public let device: MTLDevice
 
-    /// The command queue for execution.
-    private let commandQueue: MTLCommandQueue
+    /// The command queue for execution (shared across executors on this device).
+    public let commandQueue: MTLCommandQueue
+
+    /// Cached env flag for GPU profiling on the MPSGraph path.
+    private let profileGPU: Bool
 
     /// The MPSGraph device wrapper.
     private let mpsDevice: MPSGraphDevice
@@ -65,6 +68,7 @@ public final class MetalExecutor: @unchecked Sendable {
 
         self.device = device
         self.commandQueue = queue
+        self.profileGPU = ProcessInfo.processInfo.environment["METALHLO_PROFILE_GPU"] == "1"
         self.mpsDevice = MPSGraphDevice(mtlDevice: device)
         self.compilationCache = CompilationCache()
     }
@@ -265,14 +269,15 @@ public final class MetalExecutor: @unchecked Sendable {
             )
         }
 
-        // Validate input types
-        for (index, (input, expectedType)) in zip(inputs, compiled.inputTypes).enumerated() {
-            let inputType = TensorType(shape: input.shape, elementType: input.elementType)
-            if inputType != expectedType {
+        // Validate input types (zero-allocation shape/elementType comparison)
+        for index in 0..<inputs.count {
+            let input = inputs[index]
+            let expectedType = compiled.inputTypes[index]
+            if input.elementType != expectedType.elementType || input.shape != expectedType.shape {
                 throw ExecutorError.inputTypeMismatch(
                     index: index,
                     expected: expectedType,
-                    got: inputType
+                    got: TensorType(shape: input.shape, elementType: input.elementType)
                 )
             }
         }
@@ -282,42 +287,42 @@ public final class MetalExecutor: @unchecked Sendable {
         // Note: Semaphore removed - MPSGraph execution is thread-safe once compiled.
         // The command queue handles concurrent command buffer submission safely.
 
-        // Create input tensor data
+        // Create input tensor data array directly (no Dictionary or per-call NSNumber boxing).
         // When an MTLBuffer is available (large tensors), create MPSGraphTensorData
         // directly from the buffer to avoid GPU→CPU→GPU round-trip copies.
-        var inputDict: [MPSGraphTensor: MPSGraphTensorData] = [:]
-        for (tensor, storage) in zip(compiled.inputTensors, inputs) {
+        var inputDataArray: [MPSGraphTensorData] = []
+        inputDataArray.reserveCapacity(inputs.count)
+        for index in 0..<inputs.count {
+            let storage = inputs[index]
             let tensorData: MPSGraphTensorData
-            let shape = storage.shape.map { NSNumber(value: $0) }
-            let dataType = storage.elementType.mpsDataType
-
             if let ndarray = storage.mpsNDArray {
                 // Zero-copy: reuse the MPSNDArray from a previous execution directly.
                 tensorData = MPSGraphTensorData(ndarray)
-            } else if let buffer = storage.metalBuffer {
-                // Zero-copy: MPSGraphTensorData aliases the MTLBuffer directly.
-                tensorData = MPSGraphTensorData(buffer, shape: shape, dataType: dataType)
             } else {
-                // Small tensor path: copy from Data (small enough that overhead is negligible)
-                tensorData = MPSGraphTensorData(
-                    device: mpsDevice,
-                    data: storage.data,
-                    shape: shape,
-                    dataType: dataType
-                )
+                let shape = compiled.cachedInputNSShapes[index]
+                let dataType = compiled.cachedInputMPSDataTypes[index]
+                if let buffer = storage.metalBuffer {
+                    // Zero-copy: MPSGraphTensorData aliases the MTLBuffer directly.
+                    tensorData = MPSGraphTensorData(buffer, shape: shape, dataType: dataType)
+                } else {
+                    tensorData = MPSGraphTensorData(
+                        device: mpsDevice,
+                        data: storage.data,
+                        shape: shape,
+                        dataType: dataType
+                    )
+                }
             }
-            inputDict[tensor] = tensorData
+            inputDataArray.append(tensorData)
         }
 
         let encodeEndTime = CFAbsoluteTimeGetCurrent()
-
-        let inputDataArray = compiled.inputTensors.compactMap { inputDict[$0] }
 
         // Execute: synchronous run() ensures GPU work completes before reading results.
         // When METALHLO_PROFILE_GPU=1 is set, attach scheduled/completion handlers to
         // split CPU dispatch time (startTime → scheduled) from GPU compute (scheduled
         // → completion). Prints one line per call to stderr; aggregate externally.
-        let profileGPU = ProcessInfo.processInfo.environment["METALHLO_PROFILE_GPU"] == "1"
+        let profileGPU = self.profileGPU
         let outputDataArray: [MPSGraphTensorData]
         if profileGPU {
             var scheduledTime: CFAbsoluteTime = 0
@@ -358,6 +363,7 @@ public final class MetalExecutor: @unchecked Sendable {
         // (Pre-allocating output buffers via `results` is unsafe: MPSGraph may produce
         // shapes that differ from compiled.outputTypes for ops like pad/concat.)
         var outputStorages: [BufferStorage] = []
+        outputStorages.reserveCapacity(compiled.outputTypes.count)
         for (index, outputType) in compiled.outputTypes.enumerated() {
             let storage = try BufferStorage(
                 tensorData: outputDataArray[index],

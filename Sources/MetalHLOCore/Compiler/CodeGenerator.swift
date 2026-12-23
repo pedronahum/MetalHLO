@@ -764,7 +764,11 @@ public final class CodeGenerator: @unchecked Sendable {
 
         // Shape operations
         case .reshape:
-            source += generateCopyKernel(entryPoint: entryPoint, metalType: metalType)
+            if elementType == .float32 {
+                source += generateVectorizedCopyKernel(entryPoint: entryPoint)
+            } else {
+                source += generateCopyKernel(entryPoint: entryPoint, metalType: metalType)
+            }
 
         case .transpose:
             source += generateTransposeKernel(
@@ -957,6 +961,26 @@ public final class CodeGenerator: @unchecked Sendable {
 
         // Convolution operations
         case .convolution:
+            if let pointwise = generatePointwise1x1ConvMPPSource(
+                entryPoint: entryPoint,
+                inputShape: inputShapes.first ?? [],
+                weightsShape: inputShapes.count > 1 ? inputShapes[1] : [],
+                outputShape: outputShape,
+                attributes: attributes,
+                elementType: elementType
+            ) {
+                return pointwise
+            }
+            if let implicitGemm = generateImplicitGemmConv2DSource(
+                entryPoint: entryPoint,
+                inputShape: inputShapes.first ?? [],
+                weightsShape: inputShapes.count > 1 ? inputShapes[1] : [],
+                outputShape: outputShape,
+                attributes: attributes,
+                elementType: elementType
+            ) {
+                return implicitGemm
+            }
             source += generateConvolutionKernel(
                 entryPoint: entryPoint,
                 inputShape: inputShapes.first ?? [],
@@ -1280,6 +1304,28 @@ public final class CodeGenerator: @unchecked Sendable {
         {
             if (tid >= count) return;
             output[tid] = input[tid];
+        }
+        """
+    }
+
+    /// Vectorized float4 copy kernel (4 floats per thread + scalar tail) for fp32 reshapes.
+    private func generateVectorizedCopyKernel(entryPoint: String) -> String {
+        return """
+        kernel void \(entryPoint)(
+            device const float* input [[buffer(0)]],
+            device float* output [[buffer(1)]],
+            constant uint& count [[buffer(2)]],
+            uint tid [[thread_position_in_grid]])
+        {
+            const uint base = tid * 4u;
+            if (base + 4u <= count) {
+                *reinterpret_cast<device float4*>(output + base) =
+                    *reinterpret_cast<const device float4*>(input + base);
+            } else {
+                for (uint i = base; i < count; ++i) {
+                    output[i] = input[i];
+                }
+            }
         }
         """
     }
@@ -2523,6 +2569,528 @@ public final class CodeGenerator: @unchecked Sendable {
         """
     }
 
+    /// Fast MPP cooperative-tensor GEMM path for pointwise 1×1 NHWC stride-1
+    /// pad-0 ungrouped fp32 convolutions (`[B, H, W, Cin] * [1, 1, Cin, Cout]`).
+    /// In row-major NHWC layout this is bit-for-bit identical to `[B*H*W, Cin] @ [Cin, Cout]`.
+    private func generatePointwise1x1ConvMPPSource(
+        entryPoint: String,
+        inputShape: [Int],
+        weightsShape: [Int],
+        outputShape: [Int],
+        attributes: HLOAttributes,
+        elementType: ElementType
+    ) -> (String, String, TuningConfig?)? {
+        guard elementType == .float32,
+              supportsMetalPerformancePrimitives(),
+              inputShape.count == 4, weightsShape.count == 4, outputShape.count == 4 else {
+            return nil
+        }
+        let dimNumbers = attributes.convolutionDimensionNumbers
+        let inBatchDim = dimNumbers?.inputBatchDimension ?? 0
+        let inFeatureDim = dimNumbers?.inputFeatureDimension ?? 3
+        let inSpatialDims = dimNumbers?.inputSpatialDimensions ?? [1, 2]
+        let kInFeatureDim = dimNumbers?.kernelInputFeatureDimension ?? 2
+        let kOutFeatureDim = dimNumbers?.kernelOutputFeatureDimension ?? 3
+        let kSpatialDims = dimNumbers?.kernelSpatialDimensions ?? [0, 1]
+        let outBatchDim = dimNumbers?.outputBatchDimension ?? 0
+        let outFeatureDim = dimNumbers?.outputFeatureDimension ?? 3
+        let outSpatialDims = dimNumbers?.outputSpatialDimensions ?? [1, 2]
+
+        guard inBatchDim == 0, inSpatialDims == [1, 2], inFeatureDim == 3,
+              kSpatialDims == [0, 1], kInFeatureDim == 2, kOutFeatureDim == 3,
+              outBatchDim == 0, outSpatialDims == [1, 2], outFeatureDim == 3 else {
+            return nil
+        }
+        guard weightsShape[0] == 1, weightsShape[1] == 1 else { return nil }
+        let strides = attributes.windowStrides ?? [1, 1]
+        let padding = attributes.convPadding ?? [[0, 0], [0, 0]]
+        let rhsDilation = attributes.rhsDilation ?? [1, 1]
+        let lhsDilation = attributes.lhsDilation ?? [1, 1]
+        let featureGroupCount = attributes.featureGroupCount ?? 1
+        let batchGroupCount = attributes.batchGroupCount ?? 1
+        guard strides == [1, 1],
+              padding == [[0, 0], [0, 0]],
+              rhsDilation == [1, 1],
+              lhsDilation == [1, 1],
+              featureGroupCount == 1,
+              batchGroupCount == 1 else {
+            return nil
+        }
+
+        let M = outputShape[0] * outputShape[1] * outputShape[2]
+        let K = inputShape[3]
+        let N = outputShape[3]
+        guard M >= 32, K >= 16, K % 16 == 0, N >= 16 else { return nil }
+
+        let bm = 64
+        let bn = (N >= 64) ? 64 : 32
+        let tilek = (K % 32 == 0) ? 32 : 16
+        let nsg = (bn == 64) ? 4 : 2
+        let exactFp32 = ProcessInfo.processInfo.environment["METALHLO_EXACT_FP32"] == "1"
+        let relaxedFlag = exactFp32 ? "false" : "true"
+
+        let source = """
+        #include <metal_stdlib>
+        #include <metal_tensor>
+        #include <metal_cooperative_tensor>
+        #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+        using namespace metal;
+        using namespace mpp::tensor_ops;
+
+        #define BM \(bm)
+        #define BN \(bn)
+        #define TILEK \(tilek)
+        #define NSG \(nsg)
+
+        kernel void \(entryPoint)(
+            device float* A_ptr [[buffer(0)]],
+            device float* B_ptr [[buffer(1)]],
+            device float* C_ptr [[buffer(2)]],
+            constant uint& count [[buffer(3)]],
+            uint3 tgid [[threadgroup_position_in_grid]])
+        {
+            (void)count;
+            constexpr int32_t M_DIM = \(M);
+            constexpr int32_t K_DIM = \(K);
+            constexpr int32_t N_DIM = \(N);
+
+            tensor<device float, dextents<int32_t, 2>, tensor_inline> A(
+                A_ptr, dextents<int32_t, 2>{K_DIM, M_DIM});
+            tensor<device float, dextents<int32_t, 2>, tensor_inline> B(
+                B_ptr, dextents<int32_t, 2>{N_DIM, K_DIM});
+            tensor<device float, dextents<int32_t, 2>, tensor_inline> C(
+                C_ptr, dextents<int32_t, 2>{N_DIM, M_DIM});
+
+            constexpr auto desc = matmul2d_descriptor(
+                BM, BN, TILEK,
+                false, false,
+                \(relaxedFlag),
+                matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<desc, execution_simdgroups<NSG>> op;
+
+            const uint mRow = tgid.y * BM;
+            const uint nCol = tgid.x * BN;
+
+            auto sA = A.slice(0, mRow);
+            auto sB = B.slice(nCol, 0);
+            auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                cT[i] = 0.0f;
+            }
+            for (uint k = 0; k + TILEK <= uint(K_DIM); k += TILEK) {
+                auto tA = A.slice(k, mRow);
+                auto tB = B.slice(nCol, k);
+                op.run(tA, tB, cT);
+            }
+            auto mC = C.slice(nCol, mRow);
+            cT.store(mC);
+        }
+        """
+        let tuning = TuningConfig(
+            tileM: bm,
+            tileN: bn,
+            tileK: nil,
+            blockSize: nsg * 32,
+            useSharedMemory: false,
+            useSIMDGroups: true
+        )
+        return (source, entryPoint, tuning)
+    }
+
+    /// Implicit-GEMM tiled simdgroup_float8x8 kernel for NHWC fp32 ungrouped 2D
+    /// convolutions (`[B, H, W, Cin] * [kH, kW, Cin, Cout]`).
+    ///
+    /// Tile: `BM=32, BN=64, BK=16`, 4 simdgroups (128 threads/TG, arranged 2×2,
+    /// each computing a 16×32 sub-tile via 2×4 `simdgroup_float8x8` accumulators).
+    /// Uses 8 KB static threadgroup memory (shared between `As[32][16] + Bs[16][64]`
+    /// during the K loop and `Cs[32][64]` on partial boundary tiles for exact bounds-
+    /// safe stores). When `Cin % 16 == 0`, each `BK=16` block stays within a single
+    /// `(kh, kw)` tap and uses coalesced `float4` loads on both `input` and `weights`.
+    private func generateImplicitGemmConv2DSource(
+        entryPoint: String,
+        inputShape: [Int],
+        weightsShape: [Int],
+        outputShape: [Int],
+        attributes: HLOAttributes,
+        elementType: ElementType
+    ) -> (String, String, TuningConfig?)? {
+        guard elementType == .float32,
+              inputShape.count == 4, weightsShape.count == 4, outputShape.count == 4 else {
+            return nil
+        }
+        let dimNumbers = attributes.convolutionDimensionNumbers
+        let inBatchDim = dimNumbers?.inputBatchDimension ?? 0
+        let inFeatureDim = dimNumbers?.inputFeatureDimension ?? 3
+        let inSpatialDims = dimNumbers?.inputSpatialDimensions ?? [1, 2]
+        let kInFeatureDim = dimNumbers?.kernelInputFeatureDimension ?? 2
+        let kOutFeatureDim = dimNumbers?.kernelOutputFeatureDimension ?? 3
+        let kSpatialDims = dimNumbers?.kernelSpatialDimensions ?? [0, 1]
+        let outBatchDim = dimNumbers?.outputBatchDimension ?? 0
+        let outFeatureDim = dimNumbers?.outputFeatureDimension ?? 3
+        let outSpatialDims = dimNumbers?.outputSpatialDimensions ?? [1, 2]
+
+        guard inBatchDim == 0, inSpatialDims == [1, 2], inFeatureDim == 3,
+              kSpatialDims == [0, 1], kInFeatureDim == 2, kOutFeatureDim == 3,
+              outBatchDim == 0, outSpatialDims == [1, 2], outFeatureDim == 3 else {
+            return nil
+        }
+        let featureGroupCount = attributes.featureGroupCount ?? 1
+        let batchGroupCount = attributes.batchGroupCount ?? 1
+        let lhsDilation = attributes.lhsDilation ?? [1, 1]
+        guard featureGroupCount == 1, batchGroupCount == 1, lhsDilation == [1, 1] else {
+            return nil
+        }
+
+        let inH = inputShape[1], inW = inputShape[2], cIn = inputShape[3]
+        let kH = weightsShape[0], kW = weightsShape[1]
+        let outB = outputShape[0], outH = outputShape[1], outW = outputShape[2], cOut = outputShape[3]
+        let M = outB * outH * outW
+        let K = kH * kW * cIn
+        let N = cOut
+        guard M >= 32, K >= 1, N >= 64, N % 8 == 0 else { return nil }
+
+        let strides = attributes.windowStrides ?? [1, 1]
+        let padding = attributes.convPadding ?? [[0, 0], [0, 0]]
+        let rhsDilation = attributes.rhsDilation ?? [1, 1]
+        let sH = strides[0], sW = strides[1]
+        let padTop = padding[0][0], padLeft = padding[1][0]
+        let dH = rhsDilation[0], dW = rhsDilation[1]
+
+        let exactFp32 = ProcessInfo.processInfo.environment["METALHLO_EXACT_FP32"] == "1"
+        let fastCinFloat4 = (cIn % 16 == 0)
+
+        // Metal 4 MPP TF32 implicit-GEMM path (5x higher throughput than simdgroup_float8x8)
+        // when K is a multiple of BK=32 (so B.slice never hits predicated tail loads).
+        // Non-multiple-of-32 K (e.g. 7x7 Cin=3, K=147) uses simdgroup_float8x8 below.
+        if supportsMetalPerformancePrimitives() && !exactFp32 && K % 32 == 0 {
+            let loadABlockMPP: String
+            if fastCinFloat4 {
+                loadABlockMPP = """
+                    #pragma unroll
+                    for (uint halfOff = 0u; halfOff < 32u; halfOff += 16u) {
+                        const uint kBlock = kk + halfOff;
+                        float4 a4 = float4(0.0f);
+                        if (mValid && kBlock < K_TOTAL) {
+                            const uint kTap = kBlock / C_IN;
+                            const uint icBase = kBlock - kTap * C_IN + aCol0;
+                            const uint kh = kTap / KW;
+                            const uint kw = kTap - kh * KW;
+                            const int ih = int(oh * SH + kh * DH) - PAD_TOP;
+                            const int iw = int(ow * SW + kw * DW) - PAD_LEFT;
+                            if (ih >= 0 && ih < IN_H && iw >= 0 && iw < IN_W) {
+                                const size_t inOff = ((size_t(ob) * IN_H + size_t(ih)) * IN_W + size_t(iw)) * C_IN + icBase;
+                                a4 = *reinterpret_cast<const device float4*>(input + inOff);
+                            }
+                        }
+                        *reinterpret_cast<threadgroup float4*>(As + aRow * 32u + halfOff + aCol0) = a4;
+                    }
+                """
+            } else {
+                loadABlockMPP = """
+                    #pragma unroll
+                    for (uint halfOff = 0u; halfOff < 32u; halfOff += 16u) {
+                        float4 a4 = float4(0.0f);
+                        if (mValid) {
+                            #pragma unroll
+                            for (uint i = 0u; i < 4u; ++i) {
+                                const uint kIdx = kk + halfOff + aCol0 + i;
+                                if (kIdx < K_TOTAL) {
+                                    const uint kTap = kIdx / C_IN;
+                                    const uint ic = kIdx - kTap * C_IN;
+                                    const uint kh = kTap / KW;
+                                    const uint kw = kTap - kh * KW;
+                                    const int ih = int(oh * SH + kh * DH) - PAD_TOP;
+                                    const int iw = int(ow * SW + kw * DW) - PAD_LEFT;
+                                    if (ih >= 0 && ih < IN_H && iw >= 0 && iw < IN_W) {
+                                        const size_t inOff = ((size_t(ob) * IN_H + size_t(ih)) * IN_W + size_t(iw)) * C_IN + ic;
+                                        a4[i] = input[inOff];
+                                    }
+                                }
+                            }
+                        }
+                        *reinterpret_cast<threadgroup float4*>(As + aRow * 32u + halfOff + aCol0) = a4;
+                    }
+                """
+            }
+            let mppSource = """
+            #include <metal_stdlib>
+            #include <metal_tensor>
+            #include <metal_cooperative_tensor>
+            #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+            using namespace metal;
+            using namespace mpp::tensor_ops;
+
+            // Implicit-GEMM NHWC Conv2D via Metal 4 MPP TF32 matmul2d:
+            // BM=32, BN=64, BK=32, 4 simdgroups (128 threads), 4 KB threadgroup As.
+            kernel void \(entryPoint)(
+                device const float* input [[buffer(0)]],
+                device float* weights [[buffer(1)]],
+                device float* output [[buffer(2)]],
+                constant uint& count [[buffer(3)]],
+                uint3 tgid [[threadgroup_position_in_grid]],
+                uint tid [[thread_index_in_threadgroup]])
+            {
+                (void)count;
+                constexpr uint IN_H = \(inH), IN_W = \(inW), C_IN = \(cIn);
+                constexpr uint KW = \(kW);
+                constexpr uint OUT_H = \(outH), OUT_W = \(outW);
+                constexpr uint SH = \(sH), SW = \(sW), DH = \(dH), DW = \(dW);
+                constexpr int PAD_TOP = \(padTop), PAD_LEFT = \(padLeft);
+                constexpr uint M_TOTAL = \(M), K_TOTAL = \(K), N_TOTAL = \(N);
+                constexpr uint OUT_HW = OUT_H * OUT_W;
+
+                threadgroup float As[32 * 32];
+
+                const uint mBase = tgid.y * 32u;
+                const uint nBase = tgid.x * 64u;
+
+                const uint aRow = tid >> 2;          // 0..31
+                const uint aCol0 = (tid & 3u) * 4u;  // 0, 4, 8, 12
+                const uint mIdx = mBase + aRow;
+                const bool mValid = (mIdx < M_TOTAL);
+                const uint ob = mValid ? (mIdx / OUT_HW) : 0u;
+                const uint remHW = mValid ? (mIdx - ob * OUT_HW) : 0u;
+                const uint oh = remHW / OUT_W;
+                const uint ow = remHW - oh * OUT_W;
+
+                tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tA(
+                    As, dextents<int32_t, 2>{32, 32});
+                tensor<device float, dextents<int32_t, 2>, tensor_inline> B(
+                    weights, dextents<int32_t, 2>{int32_t(N_TOTAL), int32_t(K_TOTAL)});
+                tensor<device float, dextents<int32_t, 2>, tensor_inline> C(
+                    output, dextents<int32_t, 2>{int32_t(N_TOTAL), int32_t(M_TOTAL)});
+
+                constexpr auto desc = matmul2d_descriptor(
+                    32, 64, 32,
+                    false, false,
+                    true,
+                    matmul2d_descriptor::mode::multiply_accumulate);
+                matmul2d<desc, execution_simdgroups<4>> op;
+
+                auto sB = B.slice(nBase, 0);
+                auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(sB), float>();
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    cT[i] = 0.0f;
+                }
+
+                for (uint kk = 0u; kk < K_TOTAL; kk += 32u) {
+            \(loadABlockMPP)
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    auto tB = B.slice(nBase, kk);
+                    op.run(tA, tB, cT);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                auto mC = C.slice(nBase, mBase);
+                cT.store(mC);
+            }
+            """
+            let tuning = TuningConfig(
+                tileM: 32,
+                tileN: 64,
+                tileK: nil,
+                blockSize: 128,
+                useSharedMemory: false,
+                useSIMDGroups: true
+            )
+            return (mppSource, entryPoint, tuning)
+        }
+        let loadABlock: String
+        if fastCinFloat4 {
+            loadABlock = """
+                // Fast path: Cin % 16 == 0 → entire BK=16 slice shares one (kh, kw) tap
+                const uint kTap = kk / C_IN;
+                const uint icBase = kk - kTap * C_IN + aCol0;
+                const uint kh = kTap / KW;
+                const uint kw = kTap - kh * KW;
+                const int ih = int(oh * SH + kh * DH) - PAD_TOP;
+                const int iw = int(ow * SW + kw * DW) - PAD_LEFT;
+                float4 a4 = float4(0.0f);
+                if (mValid && ih >= 0 && ih < IN_H && iw >= 0 && iw < IN_W) {
+                    const size_t inOff = ((size_t(ob) * IN_H + size_t(ih)) * IN_W + size_t(iw)) * C_IN + icBase;
+                    a4 = *reinterpret_cast<const device float4*>(input + inOff);
+                }
+                *reinterpret_cast<threadgroup float4*>(As + aRow * 16u + aCol0) = a4;
+            """
+        } else {
+            loadABlock = """
+                float4 a4 = float4(0.0f);
+                if (mValid) {
+                    #pragma unroll
+                    for (uint i = 0u; i < 4u; ++i) {
+                        const uint kIdx = kk + aCol0 + i;
+                        if (kIdx < K_TOTAL) {
+                            const uint kTap = kIdx / C_IN;
+                            const uint ic = kIdx - kTap * C_IN;
+                            const uint kh = kTap / KW;
+                            const uint kw = kTap - kh * KW;
+                            const int ih = int(oh * SH + kh * DH) - PAD_TOP;
+                            const int iw = int(ow * SW + kw * DW) - PAD_LEFT;
+                            if (ih >= 0 && ih < IN_H && iw >= 0 && iw < IN_W) {
+                                const size_t inOff = ((size_t(ob) * IN_H + size_t(ih)) * IN_W + size_t(iw)) * C_IN + ic;
+                                a4[i] = input[inOff];
+                            }
+                        }
+                    }
+                }
+                *reinterpret_cast<threadgroup float4*>(As + aRow * 16u + aCol0) = a4;
+            """
+        }
+
+        let source = """
+        #include <metal_stdlib>
+        #include <metal_simdgroup_matrix>
+        using namespace metal;
+
+        // Implicit-GEMM NHWC Conv2D: BM=32, BN=64, BK=16, 4 simdgroups (128 threads).
+        kernel void \(entryPoint)(
+            device const float* input [[buffer(0)]],
+            device const float* weights [[buffer(1)]],
+            device float* output [[buffer(2)]],
+            constant uint& count [[buffer(3)]],
+            uint3 tgid [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]],
+            uint simd_gid [[simdgroup_index_in_threadgroup]])
+        {
+            (void)count;
+            constexpr uint IN_H = \(inH), IN_W = \(inW), C_IN = \(cIn);
+            constexpr uint KW = \(kW);
+            constexpr uint OUT_H = \(outH), OUT_W = \(outW), C_OUT = \(cOut);
+            constexpr uint SH = \(sH), SW = \(sW), DH = \(dH), DW = \(dW);
+            constexpr int PAD_TOP = \(padTop), PAD_LEFT = \(padLeft);
+            constexpr uint M_TOTAL = \(M), K_TOTAL = \(K), N_TOTAL = \(N);
+            constexpr uint OUT_HW = OUT_H * OUT_W;
+
+            // Single 8 KB shared scratchpad:
+            // - During K-loop: As = smem[0..<512] (32×16), Bs = smem[512..<1536] (16×64)
+            // - During boundary store: Cs = smem[0..<2048] (32×64)
+            threadgroup float smem[2048];
+            threadgroup float* As = smem;
+            threadgroup float* Bs = smem + 512;
+
+            const uint mBase = tgid.y * 32u;
+            const uint nBase = tgid.x * 64u;
+
+            // Precompute im2col output (ob, oh, ow) for this thread's A-load row once.
+            const uint aRow = tid >> 2;          // 0..31
+            const uint aCol0 = (tid & 3u) * 4u;  // 0, 4, 8, 12
+            const uint mIdx = mBase + aRow;
+            const bool mValid = (mIdx < M_TOTAL);
+            const uint ob = mValid ? (mIdx / OUT_HW) : 0u;
+            const uint remHW = mValid ? (mIdx - ob * OUT_HW) : 0u;
+            const uint oh = remHW / OUT_W;
+            const uint ow = remHW - oh * OUT_W;
+
+            // B-load coordinates: 128 threads load 16×64 = 1024 floats (2× float4 each).
+            const uint bRow0 = tid >> 4;          // 0..7 (and +8)
+            const uint bCol0 = (tid & 15u) * 4u;  // 0, 4, ..., 60
+            const bool bColValid = (nBase + bCol0 + 3u < N_TOTAL);
+
+            // 4 simdgroups arranged 2×2: each computes 16×32 via 2×4 float8x8 tiles.
+            const uint sgRow = (simd_gid >> 1) * 16u;
+            const uint sgCol = (simd_gid & 1u) * 32u;
+
+            simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 acc02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 acc03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 acc12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 acc13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            for (uint kk = 0u; kk < K_TOTAL; kk += 16u) {
+        \(loadABlock)
+                // Load Bs[16][64] (2 float4s per thread)
+                #pragma unroll
+                for (uint rStep = 0u; rStep < 16u; rStep += 8u) {
+                    const uint kIdx = kk + bRow0 + rStep;
+                    float4 b4 = float4(0.0f);
+                    if (kIdx < K_TOTAL && bColValid) {
+                        b4 = *reinterpret_cast<const device float4*>(weights + size_t(kIdx) * N_TOTAL + nBase + bCol0);
+                    }
+                    *reinterpret_cast<threadgroup float4*>(Bs + (bRow0 + rStep) * 64u + bCol0) = b4;
+                }
+
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                #pragma unroll
+                for (uint ks = 0u; ks < 16u; ks += 8u) {
+                    simdgroup_float8x8 a0, a1;
+                    simdgroup_float8x8 b0, b1, b2, b3;
+                    simdgroup_load(a0, As + (sgRow + 0u) * 16u + ks, 16);
+                    simdgroup_load(a1, As + (sgRow + 8u) * 16u + ks, 16);
+                    simdgroup_load(b0, Bs + ks * 64u + sgCol + 0u,  64);
+                    simdgroup_load(b1, Bs + ks * 64u + sgCol + 8u,  64);
+                    simdgroup_load(b2, Bs + ks * 64u + sgCol + 16u, 64);
+                    simdgroup_load(b3, Bs + ks * 64u + sgCol + 24u, 64);
+
+                    simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                    simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                    simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
+                    simdgroup_multiply_accumulate(acc03, a0, b3, acc03);
+                    simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                    simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+                    simdgroup_multiply_accumulate(acc12, a1, b2, acc12);
+                    simdgroup_multiply_accumulate(acc13, a1, b3, acc13);
+                }
+
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            // Store results: fast direct store on interior tiles, shared-staged
+            // bounds-checked store on partial boundary tiles.
+            if (mBase + 32u <= M_TOTAL && nBase + 64u <= N_TOTAL) {
+                device float* c0 = output + size_t(mBase + sgRow) * N_TOTAL + nBase + sgCol;
+                device float* c1 = c0 + 8ul * N_TOTAL;
+                simdgroup_store(acc00, c0 + 0u,  N_TOTAL);
+                simdgroup_store(acc01, c0 + 8u,  N_TOTAL);
+                simdgroup_store(acc02, c0 + 16u, N_TOTAL);
+                simdgroup_store(acc03, c0 + 24u, N_TOTAL);
+                simdgroup_store(acc10, c1 + 0u,  N_TOTAL);
+                simdgroup_store(acc11, c1 + 8u,  N_TOTAL);
+                simdgroup_store(acc12, c1 + 16u, N_TOTAL);
+                simdgroup_store(acc13, c1 + 24u, N_TOTAL);
+            } else {
+                threadgroup float* Cs = smem;
+                threadgroup float* cs0 = Cs + sgRow * 64u + sgCol;
+                threadgroup float* cs1 = cs0 + 8u * 64u;
+                simdgroup_store(acc00, cs0 + 0u,  64);
+                simdgroup_store(acc01, cs0 + 8u,  64);
+                simdgroup_store(acc02, cs0 + 16u, 64);
+                simdgroup_store(acc03, cs0 + 24u, 64);
+                simdgroup_store(acc10, cs1 + 0u,  64);
+                simdgroup_store(acc11, cs1 + 8u,  64);
+                simdgroup_store(acc12, cs1 + 16u, 64);
+                simdgroup_store(acc13, cs1 + 24u, 64);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                // 128 threads cooperatively copy 32×64 = 2048 floats (16 floats/thread)
+                for (uint idx = tid; idx < 2048u; idx += 128u) {
+                    const uint r = idx >> 6;
+                    const uint c = idx & 63u;
+                    const uint gm = mBase + r;
+                    const uint gn = nBase + c;
+                    if (gm < M_TOTAL && gn < N_TOTAL) {
+                        output[size_t(gm) * N_TOTAL + gn] = Cs[idx];
+                    }
+                }
+            }
+        }
+        """
+        let tuning = TuningConfig(
+            tileM: 32,
+            tileN: 64,
+            tileK: nil,
+            blockSize: 128,
+            useSharedMemory: false,
+            useSIMDGroups: true
+        )
+        return (source, entryPoint, tuning)
+    }
+
     /// Generates a 2D convolution kernel that handles arbitrary dimension layouts,
     /// strides, padding, dilation, and grouped convolutions.
     /// 1 thread per output element. Each thread computes the convolution sum for its output position.
@@ -3686,7 +4254,9 @@ public final class CodeGenerator: @unchecked Sendable {
     }
 
     /// Generates an optimized tiled 2D transpose kernel using shared memory.
-    /// Uses 32x32 tiles with padding to avoid bank conflicts.
+    /// Uses 32x32 tiles with +1 padding to avoid bank conflicts, executed by
+    /// 32x8 (256-thread) threadgroups (4 rows per thread) for 4x higher TG
+    /// occupancy than a 32x32 (1024-thread) launch.
     private func generateTiled2DTransposeKernel(
         entryPoint: String,
         rows: Int,
@@ -3694,10 +4264,11 @@ public final class CodeGenerator: @unchecked Sendable {
         metalType: String = "float"
     ) -> String {
         let tileSize = 32
+        let blockRows = 8
         let tilePadding = 1  // Padding to avoid bank conflicts
 
         return """
-        // Optimized tiled 2D transpose with shared memory
+        // Optimized tiled 2D transpose with shared memory (32x8 TG, 4 rows/thread)
         // Input: [\(rows), \(cols)] -> Output: [\(cols), \(rows)]
         // Uses \(tileSize)x\(tileSize) tiles with +\(tilePadding) padding to avoid bank conflicts
         kernel void \(entryPoint)(
@@ -3709,32 +4280,38 @@ public final class CodeGenerator: @unchecked Sendable {
             uint2 gid [[threadgroup_position_in_grid]],
             uint2 threads_per_tg [[threads_per_threadgroup]])
         {
-            const uint TILE_DIM = \(tileSize);
-            const uint TILE_PADDED = \(tileSize + tilePadding);
-            const uint rows = \(rows);
-            const uint cols = \(cols);
+            constexpr uint TILE_DIM = \(tileSize);
+            constexpr uint BLOCK_ROWS = \(blockRows);
+            constexpr uint TILE_PADDED = \(tileSize + tilePadding);
+            constexpr uint rows = \(rows);
+            constexpr uint cols = \(cols);
 
-            // Input tile position
             uint x_in = gid.x * TILE_DIM + tid.x;
-            uint y_in = gid.y * TILE_DIM + tid.y;
+            uint y_in_base = gid.y * TILE_DIM + tid.y;
 
-            // Load tile from input into shared memory with coalesced reads
-            // Each thread loads one element
-            if (x_in < cols && y_in < rows) {
-                tile[tid.y * TILE_PADDED + tid.x] = input[y_in * cols + x_in];
+            if (x_in < cols) {
+                #pragma unroll
+                for (uint j = 0; j < TILE_DIM; j += BLOCK_ROWS) {
+                    uint y_in = y_in_base + j;
+                    if (y_in < rows) {
+                        tile[(tid.y + j) * TILE_PADDED + tid.x] = input[y_in * cols + x_in];
+                    }
+                }
             }
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Output tile position - note the transposed tile indices
-            // We write to (gid.y, gid.x) in the output, not (gid.x, gid.y)
             uint x_out = gid.y * TILE_DIM + tid.x;
-            uint y_out = gid.x * TILE_DIM + tid.y;
+            uint y_out_base = gid.x * TILE_DIM + tid.y;
 
-            // Write transposed tile to output with coalesced writes
-            // Note: we read from [tid.x, tid.y] in the tile (transposed)
-            if (x_out < rows && y_out < cols) {
-                output[y_out * rows + x_out] = tile[tid.x * TILE_PADDED + tid.y];
+            if (x_out < rows) {
+                #pragma unroll
+                for (uint j = 0; j < TILE_DIM; j += BLOCK_ROWS) {
+                    uint y_out = y_out_base + j;
+                    if (y_out < cols) {
+                        output[y_out * rows + x_out] = tile[tid.x * TILE_PADDED + (tid.y + j)];
+                    }
+                }
             }
         }
         """
@@ -4029,16 +4606,17 @@ public final class CodeGenerator: @unchecked Sendable {
                      rhsContractDims.contains(rhsNonBatchDims.last!)
 
         // GEMV path: M=1 (vector-matrix multiply — e.g. LLM logit projection,
-        // single-token decode). The simdgroup_matrix kernel needs M ≥ 8 to
-        // fill its 8×8 tiles and wastes (8-M)/8 of every tile when M < 8.
-        // The dedicated kernel uses 32-thread TGs, each thread owns 4 output
-        // columns, giving 128 outputs/TG with cacheline-coalesced W reads.
-        // Split-K GEMV: 4 simdgroups per TG cooperate on K, sum partials via
-        // threadgroup memory. Requires K divisible by tk*numSimd = 8*4 = 32.
+        // single-token decode, BS=1 MLP inference). The simdgroup_matrix kernel
+        // needs M ≥ 8 to fill its 8×8 tiles, and the basic fallback launches
+        // only 1 threadgroup / N threads.
+        // Split-K GEMV splits K across simdgroups in each TG and reduces
+        // partials via threadgroup memory. Supports any K ≥ 16 with K % 4 == 0
+        // and N ≥ 4 (using an unrolled tk=8, tn=2 fast path when K % 32 == 0
+        // and N ≥ 64 && N % 2 == 0, and a general float4 split-K path otherwise).
         let gemvInputType = attributes.inputElementTypes?.first ?? elementType
         if elementType == .float32 && gemvInputType == .float32
            && M == 1 && batchSize == 1 && !transA && !transB
-           && N >= 64 && N % 2 == 0 && K % 32 == 0 {
+           && N >= 4 && K >= 16 && K % 4 == 0 {
             return generateGEMVSource(K: K, N: N, metalType: metalType)
         }
 
@@ -4113,26 +4691,33 @@ public final class CodeGenerator: @unchecked Sendable {
             // (it is a reduced-precision path).
             let coopExactFp32 = ProcessInfo.processInfo.environment["METALHLO_EXACT_FP32"] == "1"
 
-            // Low-level NAX GEMM (MLX gemm_loop). MLX-grade tf32 on the matrix
-            // coprocessor. Opt-in (METALHLO_NAX_GEMM=1) while it stabilizes.
-            let naxEnabled = ProcessInfo.processInfo.environment["METALHLO_NAX_GEMM"] == "1"
+            // Low-level NAX GEMM (MLX gemm_loop). Default-on for aligned fp32
+            // GEMMs (both 2D and batched) on Apple9+/Metal 4 devices where K is
+            // large enough (K >= 512, K % BK == 0) and tile count >= 64 to keep
+            // the matrix coprocessor saturated (smaller/short-K shapes run
+            // faster on CoopTF32 or MPP). Opt out with METALHLO_NAX_GEMM=0;
+            // METALHLO_EXACT_FP32=1 also disables it.
+            let naxEnabled = ProcessInfo.processInfo.environment["METALHLO_NAX_GEMM"] != "0"
             let naxCfg = CodeGenerator.naxGemmConfig()
+            let naxTiles = (M / naxCfg.bm) * (N / naxCfg.bn) * batchSize
             let naxEligible = naxEnabled && supports && isFp32 && !coopExactFp32
-                && batchSize == 1 && !transA && !transB
+                && !transA && !transB
                 && M % naxCfg.bm == 0 && N % naxCfg.bn == 0 && K % naxCfg.bk == 0
-                && (M / naxCfg.bm) * (N / naxCfg.bn) >= 16
+                && K >= 512
+                && naxTiles >= 64
 
             let coopEnabled = ProcessInfo.processInfo.environment["METALHLO_COOP_GEMM"] != "0"
             let coopCfg = CodeGenerator.coopGemmConfig()
+            let coopTiles = (M / coopCfg.bm) * (N / coopCfg.bn) * batchSize
             let coopEligible = !naxEligible && coopEnabled && supports && isFp32 && !coopExactFp32
-                && batchSize == 1 && !transA && !transB
+                && !transA && !transB
                 && M % coopCfg.bm == 0 && N % coopCfg.bn == 0 && K % coopCfg.tilek == 0
-                && (M / coopCfg.bm) * (N / coopCfg.bn) >= 16
+                && coopTiles >= 16
 
             // matmul2d MPP path. Used for non-fp32 inputs normally; also
-            // serves as a fallback for fp32 when the Steel kernel is
+            // serves as a fallback for fp32 when the Steel/NAX/Coop kernels are
             // disabled or ineligible.
-            let mppAllowsFp32 = !steelEligible && !coopEligible
+            let mppAllowsFp32 = !steelEligible && !naxEligible && !coopEligible
             let mppFp32OK = !isFp32 || mppAllowsFp32
             let use128 = supports && mppFp32OK && M % 128 == 0 && N % 128 == 0 && tg128 >= 128
             let use64  = supports && mppFp32OK && M % 64  == 0 && N % 64  == 0 && tg64  >= 16
@@ -4159,10 +4744,10 @@ public final class CodeGenerator: @unchecked Sendable {
             }
 
             if naxEligible {
-                return generateMatMul2dNAXSource()
+                return generateMatMul2dNAXSource(batchSize: batchSize, M: M, N: N, K: K)
             }
             if coopEligible {
-                return generateMatMul2dMPPCoopSource()
+                return generateMatMul2dMPPCoopSource(batchSize: batchSize)
             }
             if steelEligible {
                 return generateMatMul2dSteelSource(batchSize: batchSize, M: M, N: N, K: K)
@@ -4247,15 +4832,154 @@ public final class CodeGenerator: @unchecked Sendable {
     /// output columns but different K-direction chunks. Each simdgroup
     /// computes its own partial sums; partials are summed across simdgroups
     /// via threadgroup memory + a single barrier, and simdgroup 0 writes the
-    /// final result. This gives `numSimd × outputsPerTG_lanes` more in-flight
-    /// threads than a 32-thread-per-TG GEMV would, dramatically improving GPU
-    /// occupancy on the bandwidth-bound M=1 case.
+    /// final result.
     ///
-    /// Per-thread inner loop: tk=8 K-rows per iteration → `tk * tn = 16`
-    /// independent FMAs to pipeline.
-    ///
-    /// Caller guarantees `K % (tk * numSimd) == 0` and `N % tn == 0, N ≥ outputsPerTG`.
+    /// - Fast path (`N >= 64 && N % 2 == 0 && K % 32 == 0`): `tn = 2, tk = 8,
+    ///   numSimd = 4` (16 independent FMAs/iter, 64 outputs/TG, 128 threads/TG).
+    /// - General path (`N >= 4 && K >= 16 && K % 4 == 0`): `tn = 1`, `numSimd =
+    ///   (K >= 64 ? 8 : 4)` (32 outputs/TG, 128-256 threads/TG) looping over
+    ///   `float4` K-chunks with exact tail-free partitioning across simdgroups.
+    ///   All threads reach `threadgroup_barrier` unconditionally (no barrier
+    ///   divergence even when `N` is not a multiple of `outputsPerTG`).
     private func generateGEMVSource(K: Int, N: Int, metalType: String) -> (String, String, TuningConfig?) {
+        // Vectorized float4 + SIMD-only reduction GEMV (MLX GEMVTKernel pattern):
+        // Each simdgroup is arranged as SM=8 rows (along K) × SN=4 cols (along N),
+        // with TM=4 K-rows and TN=4 N-cols (float4) per thread → 16 cols/simdgroup,
+        // 32 K-rows/iter, 100% 128-bit coalesced W reads, ZERO threadgroup memory,
+        // ZERO cross-simdgroup barriers (register-only simd_shuffle_down reduction).
+        if N >= 64 && N % 4 == 0 && K >= 32 && K % 32 == 0 {
+            let envBN = Int(ProcessInfo.processInfo.environment["METALHLO_GEMV_BN"] ?? "")
+            let bn = envBN ?? (N >= 2048 ? 16 : (N >= 512 ? 4 : 2))
+            let outputsPerTG = bn * 4 * 4   // bn simdgroups × 4 lanes × float4
+            let tgThreads = bn * 32
+            let source = """
+            #include <metal_stdlib>
+            using namespace metal;
+
+            constant uint K_DIM = \(K);
+            constant uint N_DIM = \(N);
+
+            // Vectorized float4 GEMV: y = x @ W (MLX GEMVTKernel layout).
+            // \(bn) simdgroups/TG (\(tgThreads) threads), SM=8 × SN=4 per simdgroup,
+            // TM=4 × TN=4 (float4) per thread → \(outputsPerTG) outputs/TG.
+            // Zero threadgroup memory; K partial sums reduce via simd_shuffle_down.
+            kernel void kernel_gemv(
+                device const float* x [[buffer(0)]],
+                device const float* W [[buffer(1)]],
+                device float* y [[buffer(2)]],
+                uint tgid [[threadgroup_position_in_grid]],
+                uint simd_lane [[thread_index_in_simdgroup]],
+                uint simd_group [[simdgroup_index_in_threadgroup]])
+            {
+                constexpr uint BN = \(bn);
+                const uint thrM = simd_lane >> 2;   // 0..7 along K
+                const uint thrN = simd_lane & 3u;   // 0..3 along N (each owns float4)
+                const uint my_col = (tgid * BN + simd_group) * 16u + thrN * 4u;
+                if (my_col >= N_DIM) return;
+
+                float4 acc = float4(0.0f);
+                const size_t n_stride = size_t(N_DIM);
+                device const float* w_ptr = W + size_t(thrM * 4u) * n_stride + my_col;
+                const size_t w_step = 32ul * n_stride;
+
+                for (uint k = thrM * 4u; k < K_DIM; k += 32u) {
+                    float4 xv = *reinterpret_cast<const device float4*>(x + k);
+                    float4 w0 = *reinterpret_cast<const device float4*>(w_ptr);
+                    float4 w1 = *reinterpret_cast<const device float4*>(w_ptr + n_stride);
+                    float4 w2 = *reinterpret_cast<const device float4*>(w_ptr + 2ul * n_stride);
+                    float4 w3 = *reinterpret_cast<const device float4*>(w_ptr + 3ul * n_stride);
+                    acc = fma(xv.x, w0, acc);
+                    acc = fma(xv.y, w1, acc);
+                    acc = fma(xv.z, w2, acc);
+                    acc = fma(xv.w, w3, acc);
+                    w_ptr += w_step;
+                }
+
+                // Reduce across SM=8 rows (stride 4 in simd_lane) via SIMD shuffles
+                acc += simd_shuffle_down(acc, 16);
+                acc += simd_shuffle_down(acc, 8);
+                acc += simd_shuffle_down(acc, 4);
+
+                if (thrM == 0u) {
+                    *reinterpret_cast<device float4*>(y + my_col) = acc;
+                }
+            }
+            """
+            return (source, "kernel_gemv", TuningConfig(
+                blockSize: tgThreads,
+                useSIMDGroups: true,
+                useGEMV: true,
+                gemvNWrites: outputsPerTG
+            ))
+        }
+
+        let useFastUnrolled = (N >= 64 && N % 2 == 0 && K % 32 == 0)
+
+        if !useFastUnrolled {
+            let numSimd = (K >= 64) ? 8 : 4
+            let outputsPerTG = 32
+            let tgThreads = 32 * numSimd
+            let crossSimdReduce = (0..<numSimd).map { sg in
+                "shared[\(sg)u * 32u + simd_lane]"
+            }.joined(separator: " + ")
+
+            let source = """
+            #include <metal_stdlib>
+            using namespace metal;
+
+            constant uint K_DIM = \(K);
+            constant uint N_DIM = \(N);
+
+            // General split-K float4 GEMV: y = x @ W.
+            // \(tgThreads)-thread TG = \(numSimd) simdgroups, \(outputsPerTG) outputs/TG.
+            // Handles any K % 4 == 0 and any N >= 4 without barrier divergence.
+            kernel void kernel_gemv(
+                device const float* x [[buffer(0)]],
+                device const float* W [[buffer(1)]],
+                device float* y [[buffer(2)]],
+                uint tgid [[threadgroup_position_in_grid]],
+                uint simd_lane [[thread_index_in_simdgroup]],
+                uint simd_group [[simdgroup_index_in_threadgroup]])
+            {
+                constexpr uint NUM_SIMD = \(numSimd);
+                threadgroup float shared[\(numSimd * 32)];
+                uint my_col = tgid * 32u + simd_lane;
+                bool active = (my_col < N_DIM);
+
+                float acc = 0.0f;
+                if (active) {
+                    uint k_vecs = K_DIM / 4u;
+                    uint vecs_per_simd = (k_vecs + NUM_SIMD - 1u) / NUM_SIMD;
+                    uint v_start = simd_group * vecs_per_simd;
+                    uint v_end = min(v_start + vecs_per_simd, k_vecs);
+
+                    for (uint v = v_start; v < v_end; ++v) {
+                        uint k = v * 4u;
+                        float4 xv = *reinterpret_cast<const device float4*>(x + k);
+                        device const float* w_ptr = W + k * N_DIM + my_col;
+                        acc += xv.x * w_ptr[0];
+                        acc += xv.y * w_ptr[N_DIM];
+                        acc += xv.z * w_ptr[2u * N_DIM];
+                        acc += xv.w * w_ptr[3u * N_DIM];
+                    }
+                }
+
+                shared[simd_group * 32u + simd_lane] = acc;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (simd_group == 0u && active) {
+                    y[my_col] = \(crossSimdReduce);
+                }
+            }
+            """
+            return (source, "kernel_gemv", TuningConfig(
+                blockSize: tgThreads,
+                useSIMDGroups: true,
+                useGEMV: true,
+                gemvNWrites: outputsPerTG
+            ))
+        }
+
         let tn = 2          // outputs per thread
         let tk = 8          // K-iteration unroll — 16 independent FMAs/iter
         let numSimd = 4     // simdgroups per TG → split K into numSimd chunks
@@ -4278,13 +5002,13 @@ public final class CodeGenerator: @unchecked Sendable {
             let chunk = r / 4
             let xRef = "xs\(chunk).\(lane)"
             for c in 0..<tn {
-                multiplies += "                acc\(c) += \(xRef) * W[(k + \(r)u) * N_DIM + my_col + \(c)u];\n"
+                multiplies += "                    acc\(c) += \(xRef) * W[(k + \(r)u) * N_DIM + my_col + \(c)u];\n"
             }
         }
         let xChunks = (tk + 3) / 4
         var xLoads = ""
         for i in 0..<xChunks {
-            xLoads += "                float4 xs\(i) = *reinterpret_cast<const device float4*>(x + k + \(i * 4)u);\n"
+            xLoads += "                    float4 xs\(i) = *reinterpret_cast<const device float4*>(x + k + \(i * 4)u);\n"
         }
 
         // Cross-simdgroup partial sums. Each (simd_lane, c) has `numSimd`
@@ -4325,7 +5049,7 @@ public final class CodeGenerator: @unchecked Sendable {
             // sums. NUM_SIMD * 32 lanes * TN values per lane = \(numSimd * 32 * tn) floats.
             threadgroup float shared[\(numSimd * 32 * tn)];
             uint my_col = tgid * 32u * TN + simd_lane * TN;
-            if (my_col >= N_DIM) return;
+            bool active = (my_col < N_DIM);
 
             uint k_chunk = K_DIM / NUM_SIMD;
             uint k_start = simd_group * k_chunk;
@@ -4334,18 +5058,19 @@ public final class CodeGenerator: @unchecked Sendable {
         """
         let body = """
 
-            for (uint k = k_start; k < k_end; k += TK) {
+            if (active) {
+                for (uint k = k_start; k < k_end; k += TK) {
         \(xLoads)
         """
         let storePartial: String = {
-            var s = "            }\n\n"
+            var s = "                }\n            }\n\n"
             // Each thread writes its tn partial sums to threadgroup memory at
-            // its (simd_group, simd_lane, c) slot.
+            // its (simd_group, simd_lane, c) slot (all threads hit barrier).
             for c in 0..<tn {
                 s += "            shared[simd_group * 32u * TN + simd_lane * TN + \(c)u] = acc\(c);\n"
             }
             s += "            threadgroup_barrier(mem_flags::mem_threadgroup);\n\n"
-            s += "            if (simd_group == 0u) {\n"
+            s += "            if (simd_group == 0u && active) {\n"
             return s
         }()
         let endBlock = "            }\n}\n"
@@ -4408,18 +5133,19 @@ public final class CodeGenerator: @unchecked Sendable {
 
     /// MLX-grade tf32 GEMM: bundles MLX's tested `gemm_loop` (NAX cooperative-
     /// tensor, register-blocked) and adds a thin wrapper using our buffer ABI.
-    /// Aligned fp32, no transpose, batch 1 — caller gates on M%BM==N%BN==K%BK==0.
+    /// Aligned fp32, no transpose, supports both 2D (`batchSize == 1`) and
+    /// batched (`batchSize > 1`, using `tid.z` + `batchCount` at buffer(6)).
     /// UM/UN/UK = 16/32/16 and SK=32 are the coprocessor's natural NAX units.
-    private func generateMatMul2dNAXSource() -> (String, String, TuningConfig?) {
+    private func generateMatMul2dNAXSource(batchSize: Int, M: Int, N: Int, K: Int) -> (String, String, TuningConfig?) {
         let c = CodeGenerator.naxGemmConfig()
         let sm = c.bm / c.wm
         let sn = c.bn / c.wn
         let nsg = c.wm * c.wn
-        // MLX uses swizzle_log=2 for 's'/Pro devices: reshapes the launch grid
-        // so concurrently-resident threadgroups read overlapping A/B tiles →
-        // L2 reuse. The dispatcher reshapes the grid (gridWidth*=tile,
-        // gridHeight=ceil/tile); the kernel decodes (tid.x,tid.y)→logical tile.
-        let swizzleLog = Int(ProcessInfo.processInfo.environment["METALHLO_NAX_SWIZZLE"] ?? "") ?? 2
+        // MLX uses swizzle_log=2 for 's'/Pro devices when tiles_m >= 4, and 0
+        // for tiny M (tiles_m <= 3) so we don't launch empty swizzle lanes.
+        let tilesM = M / c.bm
+        let defaultSwizzle = tilesM <= 3 ? 0 : 2
+        let swizzleLog = Int(ProcessInfo.processInfo.environment["METALHLO_NAX_SWIZZLE"] ?? "") ?? defaultSwizzle
         let tuning = TuningConfig(
             tileM: c.bm,
             tileN: c.bn,
@@ -4427,11 +5153,23 @@ public final class CodeGenerator: @unchecked Sendable {
             blockSize: nsg * 32,
             useSharedMemory: false,
             useSIMDGroups: true,
-            swizzleLog: swizzleLog
+            swizzleLog: swizzleLog,
+            threadgroupDims: (32, c.wn, c.wm)
         )
+        let isBatched = batchSize > 1
+        let batchCountParam = isBatched
+            ? "            constant uint& batchCount [[buffer(6)]],\n"
+            : ""
+        let batchOffsetSetup = isBatched ? """
+            if (tid.z >= batchCount) { return; }
+            const size_t batch = size_t(tid.z);
+            A += batch * size_t(M) * size_t(K);
+            B += batch * size_t(K) * size_t(N);
+            C += batch * size_t(M) * size_t(N);
+        """ : ""
         let wrapper = """
 
-        // NAX_GEMM_KERNEL (compiler keys fast-math + Metal 4.0 on this marker)
+        // NAX_GEMM_KERNEL (compiler keys Metal 4.0 + -fno-fast-math on this marker)
         using namespace metal;
         using namespace mlx::steel;
 
@@ -4445,7 +5183,7 @@ public final class CodeGenerator: @unchecked Sendable {
             constant uint& M [[buffer(3)]],
             constant uint& N [[buffer(4)]],
             constant uint& K [[buffer(5)]],
-            uint simd_group_id [[simdgroup_index_in_threadgroup]],
+        \(batchCountParam)            uint simd_group_id [[simdgroup_index_in_threadgroup]],
             uint3 tid [[threadgroup_position_in_grid]])
         {
             constexpr int BM = \(c.bm), BN = \(c.bn), BK = \(c.bk), WM = \(c.wm), WN = \(c.wn);
@@ -4460,6 +5198,8 @@ public final class CodeGenerator: @unchecked Sendable {
                               (int(tid.x) & ((1 << SWIZZLE_LOG) - 1));
             const int tid_x = int(tid.x) >> SWIZZLE_LOG;
             if (tid_x >= tiles_n || tid_y >= tiles_m) { return; }
+        \(batchOffsetSetup)
+            threadgroup_barrier(mem_flags::mem_none);
 
             const int c_row = tid_y * BM;
             const int c_col = tid_x * BN;
@@ -4488,7 +5228,7 @@ public final class CodeGenerator: @unchecked Sendable {
         return (NAXGemmBundle.metalSource + wrapper, "kernel_matmul", tuning)
     }
 
-    private func generateMatMul2dMPPCoopSource() -> (String, String, TuningConfig?) {
+    private func generateMatMul2dMPPCoopSource(batchSize: Int = 1) -> (String, String, TuningConfig?) {
         let cfg = CodeGenerator.coopGemmConfig()
         let tuning = TuningConfig(
             tileM: cfg.bm,
@@ -4498,6 +5238,17 @@ public final class CodeGenerator: @unchecked Sendable {
             useSharedMemory: false,
             useSIMDGroups: true
         )
+        let isBatched = batchSize > 1
+        let batchCountParam = isBatched
+            ? "            constant uint& batchCount [[buffer(6)]],\n"
+            : ""
+        let batchOffsetSetup = isBatched ? """
+            if (tgid.z >= batchCount) return;
+            const size_t batch = size_t(tgid.z);
+            A_ptr += batch * size_t(M) * size_t(K);
+            B_ptr += batch * size_t(K) * size_t(N);
+            C_ptr += batch * size_t(M) * size_t(N);
+        """ : ""
         let source = """
         #include <metal_stdlib>
         #include <metal_tensor>
@@ -4521,8 +5272,9 @@ public final class CodeGenerator: @unchecked Sendable {
             constant uint& M [[buffer(3)]],
             constant uint& N [[buffer(4)]],
             constant uint& K [[buffer(5)]],
-            uint3 tgid [[threadgroup_position_in_grid]])
+        \(batchCountParam)            uint3 tgid [[threadgroup_position_in_grid]])
         {
+        \(batchOffsetSetup)
             tensor<device float, dextents<int32_t, 2>, tensor_inline> A(
                 A_ptr, dextents<int32_t, 2>{int32_t(K), int32_t(M)});
             tensor<device float, dextents<int32_t, 2>, tensor_inline> B(
@@ -5743,16 +6495,16 @@ public final class CodeGenerator: @unchecked Sendable {
     }
 
     /// Float4-unrolled SIMD-per-output reduction kernel with N_WRITES outputs
-    /// packed per simdgroup. Each simdgroup of 32 threads sequentially reduces
-    /// `nWrites` outputs; with 32 simdgroups per TG we get `32 * nWrites`
-    /// outputs/TG. nWrites=4 cuts the TG count by another 4× over the
-    /// 1-output-per-simdgroup variant — important because RED-006's bottleneck
-    /// is per-TG dispatch overhead (196k outputs / 32-per-TG = 6144 TGs).
-    /// Caller must verify `reduceSize % 4 == 0`.
+    /// packed per simdgroup and `numSimd` simdgroups packed per threadgroup.
+    /// Each simdgroup of 32 threads reduces `nWrites` outputs concurrently;
+    /// with `numSimd = 8` (256 threads/TG) and `nWrites = 4`, each TG handles
+    /// 32 outputs, cutting RED-006's TG count from 49,152 down to 6,144.
+    /// Caller must verify `reduceSize % 128 == 0`.
     private func generateRowReductionSIMDPerOutputFloat4Source(
         reductionKind: ReductionKind,
         metalType: String,
-        nWrites: Int = 4
+        nWrites: Int = 4,
+        numSimd: Int = 8
     ) -> (String, String, TuningConfig?) {
         let initValue: String
         let reduceOp: String
@@ -5823,11 +6575,11 @@ public final class CodeGenerator: @unchecked Sendable {
         #include <metal_stdlib>
         using namespace metal;
 
-        // 1 simdgroup (32 threads) per TG, handling N_WRITES=\(nWrites) outputs
-        // simultaneously with N_READS=\(nReads) elements/output/iteration.
-        // Inner loop interleaves all N_WRITES outputs before any reduce —
-        // gives the compiler N_WRITES*N_READS = \(nWrites * nReads) independent
-        // loads per iteration to pipeline. Mirrors MLX's `row_reduce_simple`.
+        // \(numSimd) simdgroups (\(numSimd * 32) threads) per TG; each simdgroup
+        // handles N_WRITES=\(nWrites) outputs simultaneously with N_READS=\(nReads)
+        // elements/output/iteration. Inner loop interleaves all N_WRITES outputs
+        // before any reduce — gives the compiler N_WRITES*N_READS = \(nWrites * nReads)
+        // independent loads per iteration to pipeline. Mirrors MLX's `row_reduce_simple`.
         // Caller verifies reduceSize % (32 * N_READS) == 0.
         kernel void kernel_reduce(
             device const \(metalType)* input [[buffer(0)]],
@@ -5837,11 +6589,13 @@ public final class CodeGenerator: @unchecked Sendable {
             constant uint& reduceSize [[buffer(4)]],
             constant uint& innerSize [[buffer(5)]],
             uint tgid [[threadgroup_position_in_grid]],
-            uint simd_lane [[thread_index_in_simdgroup]])
+            uint simd_lane [[thread_index_in_simdgroup]],
+            uint simd_group [[simdgroup_index_in_threadgroup]])
         {
             constexpr uint N_WRITES = \(nWrites);
             constexpr uint N_READS = \(nReads);
-            uint outputBase = tgid * N_WRITES;
+            constexpr uint NUM_SIMD = \(numSimd);
+            uint outputBase = (tgid * NUM_SIMD + simd_group) * N_WRITES;
             if (outputBase >= outputCount) return;
 
             float initB = initValue[0];
@@ -5881,7 +6635,7 @@ public final class CodeGenerator: @unchecked Sendable {
             + endStore
 
         return (source, "kernel_reduce", TuningConfig(
-            blockSize: 32,
+            blockSize: numSimd * 32,
             useSIMDPerOutputReduction: true,
             simdPerOutputNWrites: nWrites
         ))
@@ -6482,16 +7236,78 @@ public final class CodeGenerator: @unchecked Sendable {
         let K = lhsShape.count >= 2 ? (config.transA ? lhsShape[lhsShape.count - 2] : lhsShape[lhsShape.count - 1]) : 0
         let N = rhsShape.count >= 2 ? (config.transB ? rhsShape[rhsShape.count - 2] : rhsShape[rhsShape.count - 1]) : 0
 
+        // Fast split-K SIMD-per-output kernel for small-N linear projections
+        // (e.g. final MLP classifier [32/128, 256] @ [256, 10] + bias).
+        // Each simdgroup (32 threads) cooperatively computes one output element
+        // using float4 coalesced A reads + L1-resident B reads + simd_sum,
+        // packed 8 simdgroups/TG (256 threads/TG). Zero shared memory/barriers.
+        if !config.transA && !config.transB && N > 0 && N < 32 && K >= 32 && K % 4 == 0 && !rhsShape.isEmpty {
+            let biasExpr = config.hasBias ? " + bias[col]" : ""
+            let source = """
+            #include <metal_stdlib>
+            using namespace metal;
+
+            kernel void kernel_matmul_bias_act(
+                device const float* A [[buffer(0)]],
+                device const float* B [[buffer(1)]],
+                device const float* bias [[buffer(2)]],
+                device float* C [[buffer(3)]],
+                constant uint& M [[buffer(4)]],
+                constant uint& N [[buffer(5)]],
+                constant uint& K [[buffer(6)]],
+                uint tgid [[threadgroup_position_in_grid]],
+                uint simd_lane [[thread_index_in_simdgroup]],
+                uint simd_group [[simdgroup_index_in_threadgroup]])
+            {
+                const uint outIdx = tgid * 8u + simd_group;
+                const uint total = M * N;
+                if (outIdx >= total) return;
+
+                const uint row = outIdx / N;
+                const uint col = outIdx % N;
+                device const float* aRow = A + row * K;
+                device const float* bCol = B + col;
+
+                float acc = 0.0f;
+                for (uint k = simd_lane * 4u; k < K; k += 128u) {
+                    float4 a4 = *reinterpret_cast<const device float4*>(aRow + k);
+                    const uint bOff = k * N;
+                    acc = fma(a4.x, bCol[bOff], acc);
+                    acc = fma(a4.y, bCol[bOff + N], acc);
+                    acc = fma(a4.z, bCol[bOff + 2u * N], acc);
+                    acc = fma(a4.w, bCol[bOff + 3u * N], acc);
+                }
+                float sum = simd_sum(acc);
+                if (simd_lane == 0u) {
+                    float x = sum\(biasExpr);
+                    C[outIdx] = \(activationCode);
+                }
+            }
+            """
+            let tuning = TuningConfig(
+                tileM: nil,
+                tileN: nil,
+                tileK: nil,
+                blockSize: 256,
+                useSharedMemory: false,
+                useSIMDGroups: true
+            )
+            return (source, "kernel_matmul_bias_act", tuning)
+        }
+
         // Choose cooperative-tensor tile geometry:
-        // - For smaller matrices (M <= 64 or N <= 256) or K % 32 != 0 (e.g. K=784),
+        // - For very small M (M <= 32, e.g. BS=32 MLPs), use 32x32x16 (2 simdgroups)
+        //   to double TG count and avoid wasting half of a 64-row tile.
+        // - For medium matrices (M <= 64 or N <= 256) or K % tilek != 0 (e.g. K=784),
         //   use 64x64x16 (4 simdgroups) for higher TG occupancy and K % 16 support.
-        // - For larger matrices with K % 32 == 0, use coopGemmConfig() (typically 128x128x32).
+        // - For larger matrices with K % tilek == 0, use coopGemmConfig().
         let baseCfg = CodeGenerator.coopGemmConfig()
-        let useSmallTile = (M <= 64 || N <= 256 || K % baseCfg.tilek != 0)
-        let bm = useSmallTile ? 64 : baseCfg.bm
-        let bn = useSmallTile ? 64 : baseCfg.bn
-        let tilek = useSmallTile ? 16 : baseCfg.tilek
-        let nsg = useSmallTile ? 4 : baseCfg.nsg
+        let useTinyMTile = (M <= 32 && N >= 32)
+        let useSmallTile = !useTinyMTile && (M <= 64 || N <= 256 || K % baseCfg.tilek != 0)
+        let bm = useTinyMTile ? 32 : (useSmallTile ? 64 : baseCfg.bm)
+        let bn = useTinyMTile ? 32 : (useSmallTile ? 64 : baseCfg.bn)
+        let tilek = (useTinyMTile || useSmallTile) ? 16 : baseCfg.tilek
+        let nsg = useTinyMTile ? 2 : (useSmallTile ? 4 : baseCfg.nsg)
 
         // Use Metal 4 MPP cooperative tensor when macOS 26+ and K is a multiple of tilek.
         let useCoopMPP: Bool = {
@@ -7780,15 +8596,21 @@ public final class CodeGenerator: @unchecked Sendable {
 
                 // Threads per threadgroup. Default 128 (4 simdgroups). The MPP
                 // kernel signals an alternate count (e.g. 256 for 8 simdgroups)
-                // via tuning.blockSize.
+                // via tuning.blockSize, or explicit 3D dims via tuning.threadgroupDims.
                 let simdgroupThreads = tuning?.blockSize ?? 128
+                let simdgroupTGSize: MTLSize = {
+                    if let dims = tuning?.threadgroupDims {
+                        return MTLSize(width: dims.0, height: dims.1, depth: dims.2)
+                    }
+                    return MTLSize(width: simdgroupThreads, height: 1, depth: 1)
+                }()
 
                 if batchSize > 1 {
                     // 3D dispatch for batched matmul
                     if useSimdgroup {
                         return DispatchConfig(
                             gridSize: MTLSize(width: gridWidth, height: gridHeight, depth: batchSize),
-                            threadgroupSize: MTLSize(width: simdgroupThreads, height: 1, depth: 1)
+                            threadgroupSize: simdgroupTGSize
                         )
                     } else {
                         return DispatchConfig(
@@ -7800,7 +8622,7 @@ public final class CodeGenerator: @unchecked Sendable {
                     if useSimdgroup {
                         return DispatchConfig(
                             gridSize: MTLSize(width: gridWidth, height: gridHeight, depth: 1),
-                            threadgroupSize: MTLSize(width: simdgroupThreads, height: 1, depth: 1)
+                            threadgroupSize: simdgroupTGSize
                         )
                     } else {
                         // Basic tiled matmul needs the full 32x32 threadgroup to
@@ -7885,7 +8707,7 @@ public final class CodeGenerator: @unchecked Sendable {
                     let gridHeight = (inputRows + tileSize - 1) / tileSize
                     return DispatchConfig(
                         gridSize: MTLSize(width: gridWidth, height: gridHeight, depth: 1),
-                        threadgroupSize: MTLSize(width: tileSize, height: tileSize, depth: 1)
+                        threadgroupSize: MTLSize(width: tileSize, height: 8, depth: 1)
                     )
                 }
 
@@ -7914,6 +8736,20 @@ public final class CodeGenerator: @unchecked Sendable {
                 // Use non-vectorized 1D dispatch to match the kernel
                 return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
             case .convolution:
+                // Pointwise 1x1 NHWC conv uses MPP cooperative-tensor 2D GEMM dispatch
+                if let tuning = tuning, tuning.useSIMDGroups,
+                   let tileM = tuning.tileM, let tileN = tuning.tileN,
+                   outputShape.count == 4 {
+                    let M = outputShape[0] * outputShape[1] * outputShape[2]
+                    let N = outputShape[3]
+                    let gridWidth = (N + tileN - 1) / tileN
+                    let gridHeight = (M + tileM - 1) / tileM
+                    let blockSize = tuning.blockSize ?? 128
+                    return DispatchConfig(
+                        gridSize: MTLSize(width: max(gridWidth, 1), height: max(gridHeight, 1), depth: 1),
+                        threadgroupSize: MTLSize(width: blockSize, height: 1, depth: 1)
+                    )
+                }
                 // Convolution kernel: 1 thread per output element
                 return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
             case .reduceWindow:
@@ -7963,8 +8799,11 @@ public final class CodeGenerator: @unchecked Sendable {
                 // Slice kernel is NOT vectorized - it expects tid to be the output element index
                 return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
             case .reshape:
-                // Reshape uses a non-vectorized copy kernel (1 element per thread).
-                // Must not use the default float32 vectorized dispatch (8 elements/thread).
+                // Float32 reshape uses vectorized float4 copy (4 elements/thread);
+                // other types use 1 element per thread.
+                if elementType == .float32 {
+                    return DispatchConfig.dispatch1D(elements: (totalElements + 3) / 4, threadgroupSize: 256)
+                }
                 return DispatchConfig.dispatch1D(elements: totalElements, threadgroupSize: 256)
             case .reverse, .pad, .concatenate, .iota, .select, .clamp,
                  .dynamicSlice, .dynamicUpdateSlice, .reducePrecision:
@@ -8022,15 +8861,24 @@ public final class CodeGenerator: @unchecked Sendable {
             if outputShape.count >= 2 {
                 let M = outputShape[outputShape.count - 2]
                 let N = outputShape[outputShape.count - 1]
-                if let tuning = tuning, tuning.useSIMDGroups,
-                   let tileM = tuning.tileM, let tileN = tuning.tileN {
-                    let gridWidth = (N + tileN - 1) / tileN
-                    let gridHeight = (M + tileM - 1) / tileM
-                    let blockSize = tuning.blockSize ?? 128
-                    return DispatchConfig(
-                        gridSize: MTLSize(width: max(gridWidth, 1), height: max(gridHeight, 1), depth: 1),
-                        threadgroupSize: MTLSize(width: blockSize, height: 1, depth: 1)
-                    )
+                if let tuning = tuning, tuning.useSIMDGroups {
+                    if let tileM = tuning.tileM, let tileN = tuning.tileN {
+                        let gridWidth = (N + tileN - 1) / tileN
+                        let gridHeight = (M + tileM - 1) / tileM
+                        let blockSize = tuning.blockSize ?? 128
+                        return DispatchConfig(
+                            gridSize: MTLSize(width: max(gridWidth, 1), height: max(gridHeight, 1), depth: 1),
+                            threadgroupSize: MTLSize(width: blockSize, height: 1, depth: 1)
+                        )
+                    } else {
+                        // Small-N split-K SIMD-per-output path: 8 simdgroups/TG (256 threads)
+                        let totalOutputs = M * N
+                        let numTGs = (totalOutputs + 7) / 8
+                        return DispatchConfig(
+                            gridSize: MTLSize(width: max(numTGs, 1), height: 1, depth: 1),
+                            threadgroupSize: MTLSize(width: tuning.blockSize ?? 256, height: 1, depth: 1)
+                        )
+                    }
                 }
                 return DispatchConfig.dispatch2D(width: N, height: M)
             }
