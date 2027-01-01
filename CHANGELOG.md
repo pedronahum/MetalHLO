@@ -52,20 +52,29 @@ All notable changes to MetalHLO are documented in this file.
 - **Issue templates**: Bug report and feature request templates for standardized issue reporting.
 - **PR template**: Standardized pull request template with summary, motivation, verification, and checklist sections.
 
+### Added (P1/P2 - Release & Planning)
+
+- **Pinned StableHLO commit**: Test corpus pinned to `68a5b4e48593bcd2f6147248ff3eb67cb0a758a8` (2026-12-31)
+- **Pinned PJRT header**: Documented upstream commit `b39355f031d95a2361b99204a8f53f3cc24ad86b` (2026-12-23)
+- **docs/RELEASING.md**: Semantic versioning policy, release checklist, branch protection requirements, compatibility matrix
+- **docs/TECHNICAL_DEBT.md**: Prioritized technical debt tracker with modularization plan, typed IR routing migration, and integration test fix strategy
+
 ## Notes for Maintainers
 
-### Action Required
+### Completed Action Items
 
-1. **Pin StableHLO commit**: Update `pinnedCommit` in both test managers from `"main"` to a specific commit hash after validating the test corpus.
-2. **Pin PJRT header version**: Record the exact upstream commit for `pjrt_c_api.h` in THIRD_PARTY_NOTICES.md.
-3. **Add numerical equivalence checks**: The MLX comparison should verify output correctness before computing speedup. This requires exposing output values from benchmark results (not yet implemented).
-4. **Interleaved benchmark ordering**: MLX comparison should randomize/interleave execution order to control for thermal and cache effects (not yet implemented).
-5. **Update benchmark build instructions**: Document that benchmarks are now built from the `Benchmarks/` directory.
+1. ✅ **Pin StableHLO commit**: Pinned to `68a5b4e` in both test managers
+2. ✅ **Pin PJRT header version**: Documented in THIRD_PARTY_NOTICES.md
+3. ✅ **Release process**: Documented in docs/RELEASING.md
+4. ✅ **Technical debt tracking**: Documented in docs/TECHNICAL_DEBT.md
 
-### Known Remaining Issues (from holistic assessment)
+### Remaining Action Items
 
-- P1: Documentation drift between README and code behavior (partially addressed)
-- P1: No semantic versioning or release process
-- P1: Large core files need modularization (CodeGenerator.swift ~485KB, MPSGraphCompiler.swift ~277KB, Parser.swift ~217KB)
-- P2: Typed IR-based backend routing instead of string matching
-- P2: Backup maintainer or release owner needed (contributor docs added)
+1. **Add numerical equivalence checks**: The MLX comparison should verify output correctness before computing speedup. This requires exposing output values from benchmark results.
+2. **Interleaved benchmark ordering**: MLX comparison should randomize/interleave execution order to control for thermal and cache effects.
+3. **Fix integration test failures**: See docs/TECHNICAL_DEBT.md for known failures and fix strategy.
+4. **Modularize large files**: See docs/TECHNICAL_DEBT.md for proposed file splits.
+5. **Typed IR routing**: See docs/TECHNICAL_DEBT.md for migration plan.
+6. **Configure branch protection**: Require PR reviews and passing CI on `main`.
+7. **Create first release**: Tag v0.1.0 when ready.
+8. **Backup maintainer**: Identify and onboard a backup maintainer or release owner.

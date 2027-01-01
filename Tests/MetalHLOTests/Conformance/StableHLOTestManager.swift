@@ -11,8 +11,8 @@ public final class StableHLOTestManager: @unchecked Sendable {
 
     /// Pinned StableHLO commit for reproducible test corpus.
     /// Update this hash deliberately when upgrading the test suite.
-    /// Last validated: 2027-01-01
-    private static let pinnedCommit = "main" // TODO: Replace with specific commit hash after validating test corpus
+    /// Pinned: 2027-01-01 to stablehlo@68a5b4e (2026-12-31)
+    private static let pinnedCommit = "68a5b4e48593bcd2f6147248ff3eb67cb0a758a8"
 
     /// Base URL for raw StableHLO test files
     private static let baseURL = "https://raw.githubusercontent.com/openxla/stablehlo/\(pinnedCommit)/stablehlo/testdata/"
