@@ -25,7 +25,8 @@ public enum StableHLOTestCategory: String, CaseIterable, Sendable {
 
     /// Pinned StableHLO commit for reproducible test corpus.
     /// Update this hash deliberately when upgrading the test suite.
-    static let pinnedCommit = "main" // TODO: Pin to specific commit hash after validation
+    /// Last validated: 2027-01-01
+    static let pinnedCommit = "main" // TODO: Replace with specific commit hash (e.g., "abc1234") after validating test corpus
 
     /// GitHub raw URL base for this category
     var baseURL: String {

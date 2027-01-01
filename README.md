@@ -62,13 +62,16 @@ dependencies: [
 ```bash
 git clone https://github.com/pedronahum/MetalHLO.git
 cd MetalHLO
+
+# Build the core library
 swift build
 swift test --no-parallel
 
 # Build the PJRT plugin for JAX integration
 swift build -c release --product PJRTMetalHLO
 
-# Build and run the MetalHLO vs MLX benchmark suite
+# Build and run benchmarks (separate package)
+cd Benchmarks
 swift build -c release --product mlx-comparison
 .build/release/mlx-comparison -O3
 ```
@@ -88,6 +91,16 @@ If the plugin dylib isn't found automatically, point to it explicitly:
 
 ```bash
 export METALHLO_PLUGIN_PATH=/path/to/libPJRTMetalHLO.dylib
+```
+
+The PJRT plugin requires the canonical bytecode converter script
+(`python/jax_plugins/metalhlo/bytecode_to_text.py`) at runtime. It is located
+automatically in source builds. For bundled installations, set:
+
+```bash
+export METALHLO_BYTECODE_CONVERTER=/path/to/bytecode_to_text.py
+# Or set the source root:
+export METALHLO_SOURCE_ROOT=/path/to/MetalHLO
 ```
 
 ## Quick Start
