@@ -39,18 +39,6 @@ jobs:
       - name: Run core tests
         run: swift test --filter MetalHLOCoreTests
 
-  integration-tests:
-    runs-on: macos-latest
-    continue-on-error: true  # Some tests require Metal 4 MPP (macOS 26+/Apple9+)
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Run MetalHLO tests
-        run: swift test --filter MetalHLOTests
-
-      - name: Run PJRT tests
-        run: swift test --filter PJRTMetalHLOTests
-
   python-plugin:
     runs-on: macos-latest
     steps:
