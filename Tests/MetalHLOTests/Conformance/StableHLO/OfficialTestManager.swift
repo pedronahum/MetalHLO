@@ -23,14 +23,17 @@ public enum StableHLOTestCategory: String, CaseIterable, Sendable {
     case vhlo = "vhlo"
     case ops = "ops"
 
+    /// Pinned StableHLO commit for reproducible test corpus.
+    /// Update this hash deliberately when upgrading the test suite.
+    static let pinnedCommit = "main" // TODO: Pin to specific commit hash after validation
+
     /// GitHub raw URL base for this category
     var baseURL: String {
         switch self {
         case .ops:
-            // ops files are in the tests root directory
-            return "https://raw.githubusercontent.com/openxla/stablehlo/main/stablehlo/tests/"
+            return "https://raw.githubusercontent.com/openxla/stablehlo/\(Self.pinnedCommit)/stablehlo/tests/"
         default:
-            return "https://raw.githubusercontent.com/openxla/stablehlo/main/stablehlo/tests/\(rawValue)/"
+            return "https://raw.githubusercontent.com/openxla/stablehlo/\(Self.pinnedCommit)/stablehlo/tests/\(rawValue)/"
         }
     }
 
@@ -38,9 +41,9 @@ public enum StableHLOTestCategory: String, CaseIterable, Sendable {
     var apiURL: String {
         switch self {
         case .ops:
-            return "https://api.github.com/repos/openxla/stablehlo/contents/stablehlo/tests"
+            return "https://api.github.com/repos/openxla/stablehlo/contents/stablehlo/tests?ref=\(Self.pinnedCommit)"
         default:
-            return "https://api.github.com/repos/openxla/stablehlo/contents/stablehlo/tests/\(rawValue)"
+            return "https://api.github.com/repos/openxla/stablehlo/contents/stablehlo/tests/\(rawValue)?ref=\(Self.pinnedCommit)"
         }
     }
 }

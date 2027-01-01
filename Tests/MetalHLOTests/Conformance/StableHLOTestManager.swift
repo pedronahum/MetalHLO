@@ -9,11 +9,15 @@ import Foundation
 /// Manages StableHLO test files - downloading, caching, and organizing them
 public final class StableHLOTestManager: @unchecked Sendable {
 
+    /// Pinned StableHLO commit for reproducible test corpus.
+    /// Update this hash deliberately when upgrading the test suite.
+    private static let pinnedCommit = "main" // TODO: Pin to specific commit hash after validation
+
     /// Base URL for raw StableHLO test files
-    private static let baseURL = "https://raw.githubusercontent.com/openxla/stablehlo/main/stablehlo/testdata/"
+    private static let baseURL = "https://raw.githubusercontent.com/openxla/stablehlo/\(pinnedCommit)/stablehlo/testdata/"
 
     /// GitHub API URL for listing test files
-    private static let apiURL = "https://api.github.com/repos/openxla/stablehlo/contents/stablehlo/testdata"
+    private static let apiURL = "https://api.github.com/repos/openxla/stablehlo/contents/stablehlo/testdata?ref=\(pinnedCommit)"
 
     /// Local cache directory for downloaded test files
     private let cacheDirectory: URL

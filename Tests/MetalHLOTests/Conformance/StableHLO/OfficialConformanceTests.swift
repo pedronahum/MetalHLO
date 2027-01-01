@@ -33,8 +33,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one abs test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("Debug f64 test")
@@ -90,8 +94,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one add test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("multiply.mlir - Multiplication")
@@ -101,8 +109,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one multiply test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("subtract.mlir - Subtraction")
@@ -112,8 +124,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one subtract test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("divide.mlir - Division")
@@ -123,8 +139,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one divide test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     // MARK: - Unary Math Operations
@@ -136,8 +156,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one exponential test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("log.mlir - Natural logarithm")
@@ -147,8 +171,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one log test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("sqrt.mlir - Square root")
@@ -158,8 +186,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one sqrt test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("negate.mlir - Negation")
@@ -169,8 +201,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one negate test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     // MARK: - Trigonometric Operations
@@ -182,8 +218,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one sine test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("cosine.mlir - Cosine")
@@ -193,8 +233,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one cosine test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("tanh.mlir - Hyperbolic tangent")
@@ -204,8 +248,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one tanh test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     // MARK: - Comparison Operations
@@ -217,8 +265,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one compare test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     // MARK: - Shape Operations
@@ -230,8 +282,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one broadcast_in_dim test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("reshape.mlir - Reshape")
@@ -241,8 +297,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one reshape test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("concatenate.mlir - Concatenation")
@@ -252,8 +312,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one concatenate test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("transpose.mlir - Transpose")
@@ -263,8 +327,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one transpose test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     // MARK: - Reduction Operations
@@ -276,8 +344,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one reduce test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     // MARK: - Matrix Operations
@@ -289,8 +361,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one dot_general test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("dot_general.mlir - Integer matmul with integrated backend")
@@ -340,8 +416,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one select test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("clamp.mlir - Clamp operation")
@@ -351,8 +431,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one clamp test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     // MARK: - Bitwise Operations
@@ -364,8 +448,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one and test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("or.mlir - Bitwise OR")
@@ -375,8 +463,12 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one or test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     @Test("xor.mlir - Bitwise XOR")
@@ -386,24 +478,25 @@ struct OfficialInterpretTests {
 
         printResults(results)
 
-        let passed = results.filter { $0.passed || $0.errorMessage?.contains("SKIPPED") == true }.count
-        #expect(passed > 0, "At least one xor test should pass")
+        let passed = results.filter { $0.passed }.count
+        let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
+        #expect(failed == 0, "Unexpected test failures")
+        #expect(skipped == 0, "Unexpected skipped tests")
+        #expect(passed > 0, "No tests passed")
     }
 
     // MARK: - Helpers
 
     private func printResults(_ results: [InterpretTestResult]) {
-        for result in results {
-            print(result.summary)
-        }
-
         let total = results.count
         let passed = results.filter { $0.passed }.count
         let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
-        let failed = total - passed
+        let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
 
-        print("\n=== Summary ===")
-        print("Total: \(total), Passed: \(passed), Skipped: \(skipped), Failed: \(failed)")
+        #expect(failed == 0, "Unexpected test failures: \(failed)")
+        #expect(skipped == 0, "Unexpected skipped tests: \(skipped)")
+        #expect(passed > 0, "No tests passed (total=\(total))")
     }
 }
 
@@ -500,14 +593,17 @@ struct OfficialExtendedMathTests {
     private func runTestFile(_ filename: String) async throws {
         let runner = try InterpretTestRunner()
         let results = try await runner.runTestFile(filename, category: .interpret)
-        printResults(results, filename: filename)
+        assertStrictResults(results, filename: filename)
     }
 
-    private func printResults(_ results: [InterpretTestResult], filename: String) {
+    private func assertStrictResults(_ results: [InterpretTestResult], filename: String) {
         let passed = results.filter { $0.passed }.count
         let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
         let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
-        print("\(filename): Passed=\(passed), Skipped=\(skipped), Failed=\(failed)")
+
+        #expect(failed == 0, "\(filename): \(failed) test(s) failed")
+        #expect(skipped == 0, "\(filename): \(skipped) test(s) were skipped (unexpected)")
+        #expect(passed > 0, "\(filename): No tests passed (total=\(results.count))")
     }
 }
 
@@ -549,14 +645,17 @@ struct OfficialBitwiseTests {
     private func runTestFile(_ filename: String) async throws {
         let runner = try InterpretTestRunner()
         let results = try await runner.runTestFile(filename, category: .interpret)
-        printResults(results, filename: filename)
+        assertStrictResults(results, filename: filename)
     }
 
-    private func printResults(_ results: [InterpretTestResult], filename: String) {
+    private func assertStrictResults(_ results: [InterpretTestResult], filename: String) {
         let passed = results.filter { $0.passed }.count
         let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
         let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
-        print("\(filename): Passed=\(passed), Skipped=\(skipped), Failed=\(failed)")
+
+        #expect(failed == 0, "\(filename): \(failed) test(s) failed")
+        #expect(skipped == 0, "\(filename): \(skipped) test(s) were skipped (unexpected)")
+        #expect(passed > 0, "\(filename): No tests passed (total=\(results.count))")
     }
 }
 
@@ -606,14 +705,17 @@ struct OfficialShapeTests {
     private func runTestFile(_ filename: String) async throws {
         let runner = try InterpretTestRunner()
         let results = try await runner.runTestFile(filename, category: .interpret)
-        printResults(results, filename: filename)
+        assertStrictResults(results, filename: filename)
     }
 
-    private func printResults(_ results: [InterpretTestResult], filename: String) {
+    private func assertStrictResults(_ results: [InterpretTestResult], filename: String) {
         let passed = results.filter { $0.passed }.count
         let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
         let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
-        print("\(filename): Passed=\(passed), Skipped=\(skipped), Failed=\(failed)")
+
+        #expect(failed == 0, "\(filename): \(failed) test(s) failed")
+        #expect(skipped == 0, "\(filename): \(skipped) test(s) were skipped (unexpected)")
+        #expect(passed > 0, "\(filename): No tests passed (total=\(results.count))")
     }
 }
 
@@ -632,14 +734,17 @@ struct OfficialReductionTests {
     private func runTestFile(_ filename: String) async throws {
         let runner = try InterpretTestRunner()
         let results = try await runner.runTestFile(filename, category: .interpret)
-        printResults(results, filename: filename)
+        assertStrictResults(results, filename: filename)
     }
 
-    private func printResults(_ results: [InterpretTestResult], filename: String) {
+    private func assertStrictResults(_ results: [InterpretTestResult], filename: String) {
         let passed = results.filter { $0.passed }.count
         let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
         let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
-        print("\(filename): Passed=\(passed), Skipped=\(skipped), Failed=\(failed)")
+
+        #expect(failed == 0, "\(filename): \(failed) test(s) failed")
+        #expect(skipped == 0, "\(filename): \(skipped) test(s) were skipped (unexpected)")
+        #expect(passed > 0, "\(filename): No tests passed (total=\(results.count))")
     }
 }
 
@@ -658,14 +763,17 @@ struct OfficialNNTests {
     private func runTestFile(_ filename: String) async throws {
         let runner = try InterpretTestRunner()
         let results = try await runner.runTestFile(filename, category: .interpret)
-        printResults(results, filename: filename)
+        assertStrictResults(results, filename: filename)
     }
 
-    private func printResults(_ results: [InterpretTestResult], filename: String) {
+    private func assertStrictResults(_ results: [InterpretTestResult], filename: String) {
         let passed = results.filter { $0.passed }.count
         let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
         let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
-        print("\(filename): Passed=\(passed), Skipped=\(skipped), Failed=\(failed)")
+
+        #expect(failed == 0, "\(filename): \(failed) test(s) failed")
+        #expect(skipped == 0, "\(filename): \(skipped) test(s) were skipped (unexpected)")
+        #expect(passed > 0, "\(filename): No tests passed (total=\(results.count))")
     }
 }
 
@@ -706,14 +814,17 @@ struct OfficialDynamicTests {
     private func runTestFile(_ filename: String) async throws {
         let runner = try InterpretTestRunner()
         let results = try await runner.runTestFile(filename, category: .interpret)
-        printResults(results, filename: filename)
+        assertStrictResults(results, filename: filename)
     }
 
-    private func printResults(_ results: [InterpretTestResult], filename: String) {
+    private func assertStrictResults(_ results: [InterpretTestResult], filename: String) {
         let passed = results.filter { $0.passed }.count
         let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
         let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
-        print("\(filename): Passed=\(passed), Skipped=\(skipped), Failed=\(failed)")
+
+        #expect(failed == 0, "\(filename): \(failed) test(s) failed")
+        #expect(skipped == 0, "\(filename): \(skipped) test(s) were skipped (unexpected)")
+        #expect(passed > 0, "\(filename): No tests passed (total=\(results.count))")
     }
 }
 
@@ -750,14 +861,17 @@ struct OfficialControlFlowTests {
     private func runTestFile(_ filename: String) async throws {
         let runner = try InterpretTestRunner()
         let results = try await runner.runTestFile(filename, category: .interpret)
-        printResults(results, filename: filename)
+        assertStrictResults(results, filename: filename)
     }
 
-    private func printResults(_ results: [InterpretTestResult], filename: String) {
+    private func assertStrictResults(_ results: [InterpretTestResult], filename: String) {
         let passed = results.filter { $0.passed }.count
         let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
         let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
-        print("\(filename): Passed=\(passed), Skipped=\(skipped), Failed=\(failed)")
+
+        #expect(failed == 0, "\(filename): \(failed) test(s) failed")
+        #expect(skipped == 0, "\(filename): \(skipped) test(s) were skipped (unexpected)")
+        #expect(passed > 0, "\(filename): No tests passed (total=\(results.count))")
     }
 }
 
@@ -784,14 +898,17 @@ struct OfficialComplexTests {
     private func runTestFile(_ filename: String) async throws {
         let runner = try InterpretTestRunner()
         let results = try await runner.runTestFile(filename, category: .interpret)
-        printResults(results, filename: filename)
+        assertStrictResults(results, filename: filename)
     }
 
-    private func printResults(_ results: [InterpretTestResult], filename: String) {
+    private func assertStrictResults(_ results: [InterpretTestResult], filename: String) {
         let passed = results.filter { $0.passed }.count
         let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
         let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
-        print("\(filename): Passed=\(passed), Skipped=\(skipped), Failed=\(failed)")
+
+        #expect(failed == 0, "\(filename): \(failed) test(s) failed")
+        #expect(skipped == 0, "\(filename): \(skipped) test(s) were skipped (unexpected)")
+        #expect(passed > 0, "\(filename): No tests passed (total=\(results.count))")
     }
 }
 
@@ -808,14 +925,17 @@ struct OfficialTupleTests {
     private func runTestFile(_ filename: String) async throws {
         let runner = try InterpretTestRunner()
         let results = try await runner.runTestFile(filename, category: .interpret)
-        printResults(results, filename: filename)
+        assertStrictResults(results, filename: filename)
     }
 
-    private func printResults(_ results: [InterpretTestResult], filename: String) {
+    private func assertStrictResults(_ results: [InterpretTestResult], filename: String) {
         let passed = results.filter { $0.passed }.count
         let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
         let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
-        print("\(filename): Passed=\(passed), Skipped=\(skipped), Failed=\(failed)")
+
+        #expect(failed == 0, "\(filename): \(failed) test(s) failed")
+        #expect(skipped == 0, "\(filename): \(skipped) test(s) were skipped (unexpected)")
+        #expect(passed > 0, "\(filename): No tests passed (total=\(results.count))")
     }
 }
 
@@ -832,14 +952,17 @@ struct OfficialQuantizationTests {
     private func runTestFile(_ filename: String) async throws {
         let runner = try InterpretTestRunner()
         let results = try await runner.runTestFile(filename, category: .interpret)
-        printResults(results, filename: filename)
+        assertStrictResults(results, filename: filename)
     }
 
-    private func printResults(_ results: [InterpretTestResult], filename: String) {
+    private func assertStrictResults(_ results: [InterpretTestResult], filename: String) {
         let passed = results.filter { $0.passed }.count
         let skipped = results.filter { $0.errorMessage?.contains("SKIPPED") == true }.count
         let failed = results.filter { !$0.passed && $0.errorMessage?.contains("SKIPPED") != true }.count
-        print("\(filename): Passed=\(passed), Skipped=\(skipped), Failed=\(failed)")
+
+        #expect(failed == 0, "\(filename): \(failed) test(s) failed")
+        #expect(skipped == 0, "\(filename): \(skipped) test(s) were skipped (unexpected)")
+        #expect(passed > 0, "\(filename): No tests passed (total=\(results.count))")
     }
 }
 

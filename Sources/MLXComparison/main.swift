@@ -293,8 +293,10 @@ func runComparison(filter: String?, category: String?, quick: Bool, output: Stri
             continue
         }
 
-        // Calculate speedup
-        let metalHLOMeanMs = metalHLOResult.gpuTime.mean * 1000
+        // Calculate speedup using wall-clock time for both frameworks.
+        // MetalHLO totalTime includes host dispatch + GPU execution + output extraction,
+        // matching MLX's meanTimeSeconds which includes Stream.gpu.synchronize().
+        let metalHLOMeanMs = metalHLOResult.totalTime.mean * 1000
         let mlxMeanMs = mlxResult.meanTimeSeconds * 1000
         let speedup = mlxMeanMs / metalHLOMeanMs  // > 1 means MetalHLO faster
 
@@ -305,7 +307,7 @@ func runComparison(filter: String?, category: String?, quick: Bool, output: Stri
             operation: mlxBenchmark.operation,
             metalHLOMeanMs: metalHLOMeanMs,
             mlxMeanMs: mlxMeanMs,
-            metalHLOStdDevMs: metalHLOResult.gpuTime.stdDev * 1000,
+            metalHLOStdDevMs: metalHLOResult.totalTime.stdDev * 1000,
             mlxStdDevMs: mlxResult.stdDevSeconds * 1000,
             speedup: speedup,
             iterations: measurementIterations

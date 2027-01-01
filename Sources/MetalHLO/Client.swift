@@ -72,7 +72,8 @@ public final class Client: @unchecked Sendable {
     /// - Throws: `MetalHLOError.parseFailed` or `MetalHLOError.compilationFailed`.
     /// - Returns: A compiled `Executable` ready for execution.
     public func compile(_ mlir: String) throws -> Executable {
-        try withNarrowOutputs(try compileMPSGraph(mlir), source: mlir)
+        let config = CompilationConfig(optimizationLevel: .O2)
+        return try compile(mlir, config: config)
     }
 
     /// Records which of the program's results are declared f8E4M3FN, so the
@@ -262,7 +263,7 @@ public final class Client: @unchecked Sendable {
                     if useO3FlashAttention {
                         return try compileGPUOnlyCodegen(mlir, config: config)
                     }
-                    return try compile(mlir)
+                    return try compileMPSGraph(mlir)
                 }
             }
         }
@@ -304,18 +305,18 @@ public final class Client: @unchecked Sendable {
                     return try compileGPUOnlyCodegen(mlir, config: config)
                 }
                 if !allowConvHeterogeneous {
-                    return try compile(mlir)
+                    return try compileMPSGraph(mlir)
                 }
                 // Check if the heterogeneous partitioner actually splits work onto ANE;
                 // if all ops land in a single GPU partition, compile directly to MPSGraph
                 // to skip HeterogeneousExecutor's per-call dictionary & lock overhead.
                 let plan = GPUANEPartitioner().partition(parsed.function)
                 if plan.partitions.count == 1 && plan.partitions[0].device == .gpu {
-                    return try compile(mlir)
+                    return try compileMPSGraph(mlir)
                 }
             }
             if !allowConvHeterogeneous {
-                return try compile(mlir)
+                return try compileMPSGraph(mlir)
             }
             var hetConfig = config
             hetConfig.devicePolicy = .auto

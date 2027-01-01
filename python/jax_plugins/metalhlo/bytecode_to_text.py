@@ -30,9 +30,9 @@ def main():
         r"^\s*sdy\.mesh\s+@\S+\s*=\s*<[^>]*>\s*$", "", text, flags=re.MULTILINE
     )
     text = re.sub(r"\{sdy\.sharding\s*=\s*#sdy\.sharding<[^>]*>\}", "", text)
-    # Strip precision_config and precision attributes (not needed for execution)
-    text = re.sub(r",\s*precision_config\s*=\s*\[[^\]]*\]", "", text)
-    text = re.sub(r",\s*precision\s*=\s*\[[^\]]*\]", "", text)
+    # Preserve precision_config and precision attributes — they carry
+    # semantically meaningful information about requested numerical behavior.
+    # The parser handles these and maps them to the appropriate precision policy.
 
     # Convert generic form inherent attributes <{...}> to {...} for parser compatibility
     # Matches ") <{" at end of generic form operand list and "}>" at end of attribute block

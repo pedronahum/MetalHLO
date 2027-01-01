@@ -83,9 +83,9 @@ private func convertBytecodeToText(_ bytecode: Data) -> Result<String, BytecodeE
                     lines[i] = pat.sub(in_name, lines[i])
             return '\n'.join(lines)
         text = _strip_sdy_constraints(text)
-        # Strip precision attributes
-        text = re.sub(r',\s*precision_config\s*=\s*\[[^\]]*\]', '', text)
-        text = re.sub(r',\s*precision\s*=\s*\[[^\]]*\]', '', text)
+        # Preserve precision_config and precision attributes — they carry
+        # semantically meaningful information about requested numerical behavior.
+        # The parser handles these and maps them to the appropriate precision policy.
         # Fix SSA shadows AFTER sdy stripping — the sdy.sharding_constraint
         # replacement can rename %0 to %arg0 globally, creating collisions
         # in other functions. Rename LHS of shadow defs + next-line uses.
@@ -2022,24 +2022,19 @@ func pjrt_client_compile(
             devicePolicy = resolveDevicePolicy()
         }
 
-        let executable: Executable
-        if needsMPSGraph {
-            executable = try impl.client.compile(mlirSource)
-        } else {
-            var disabledPasses = protoOpts.disabledPasses
-            if let disabledStr = ProcessInfo.processInfo.environment["METALHLO_DISABLED_PASSES"] {
-                disabledPasses.formUnion(disabledStr.split(separator: ",").map(String.init))
-            }
-            let config = CompilationConfig(
-                optimizationLevel: optLevel,
-                disabledPasses: disabledPasses,
-                devicePolicy: devicePolicy
-            )
-            if debugCompile {
-                print("[MetalHLO] Using \(optLevel) path, devicePolicy=\(devicePolicy)")
-            }
-            executable = try impl.client.compile(mlirSource, config: config)
+        var disabledPasses = protoOpts.disabledPasses
+        if let disabledStr = ProcessInfo.processInfo.environment["METALHLO_DISABLED_PASSES"] {
+            disabledPasses.formUnion(disabledStr.split(separator: ",").map(String.init))
         }
+        let config = CompilationConfig(
+            optimizationLevel: optLevel,
+            disabledPasses: disabledPasses,
+            devicePolicy: devicePolicy
+        )
+        if debugCompile {
+            print("[MetalHLO] Using \(optLevel) path, devicePolicy=\(devicePolicy), needsMPSGraph=\(needsMPSGraph)")
+        }
+        let executable = try impl.client.compile(mlirSource, config: config)
         if debugCompile {
             let elapsed = CFAbsoluteTimeGetCurrent() - compileStart
             print("[MetalHLO] Compilation done in \(String(format: "%.3f", elapsed))s")
