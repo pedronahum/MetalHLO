@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show environment
+        run: |
+          swift --version
+          xcodebuild -version
+          uname -a
+
+      - name: Build core library
+        run: swift build --target MetalHLO
+
+      - name: Build all targets
+        run: swift build
+
+      - name: Build release
+        run: swift build -c release
+
+  core-tests:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run core tests
+        run: swift test --filter MetalHLOCoreTests
+
+  python-plugin:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build PJRT plugin
+        run: swift build -c release --product PJRTMetalHLO
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install jax jaxlib
+
+      - name: Test Python plugin import
+        run: |
+          cd python
+          pip install -e .
+          python -c "import jax_plugins.metalhlo; print('Plugin imported successfully')"

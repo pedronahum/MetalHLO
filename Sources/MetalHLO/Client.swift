@@ -262,7 +262,7 @@ public final class Client: @unchecked Sendable {
                     if useO3FlashAttention {
                         return try compileGPUOnlyCodegen(mlir, config: config)
                     }
-                    return try compile(mlir)
+                    return try compileMPSGraph(mlir)
                 }
             }
         }
@@ -304,18 +304,18 @@ public final class Client: @unchecked Sendable {
                     return try compileGPUOnlyCodegen(mlir, config: config)
                 }
                 if !allowConvHeterogeneous {
-                    return try compile(mlir)
+                    return try compileMPSGraph(mlir)
                 }
                 // Check if the heterogeneous partitioner actually splits work onto ANE;
                 // if all ops land in a single GPU partition, compile directly to MPSGraph
                 // to skip HeterogeneousExecutor's per-call dictionary & lock overhead.
                 let plan = GPUANEPartitioner().partition(parsed.function)
                 if plan.partitions.count == 1 && plan.partitions[0].device == .gpu {
-                    return try compile(mlir)
+                    return try compileMPSGraph(mlir)
                 }
             }
             if !allowConvHeterogeneous {
-                return try compile(mlir)
+                return try compileMPSGraph(mlir)
             }
             var hetConfig = config
             hetConfig.devicePolicy = .auto
