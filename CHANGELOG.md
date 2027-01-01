@@ -45,6 +45,13 @@ All notable changes to MetalHLO are documented in this file.
   3. Source tree relative paths
   4. `METALHLO_SOURCE_ROOT` environment variable
 
+### Added (P2 - Governance & Documentation)
+
+- **CONTRIBUTING.md**: Comprehensive contributor guide with build instructions, testing guidelines, project structure, and areas needing help.
+- **docs/ARCHITECTURE.md**: System architecture documentation covering compilation pipeline, core components, backend selection, precision handling, and testing strategy.
+- **Issue templates**: Bug report and feature request templates for standardized issue reporting.
+- **PR template**: Standardized pull request template with summary, motivation, verification, and checklist sections.
+
 ## Notes for Maintainers
 
 ### Action Required
@@ -61,4 +68,4 @@ All notable changes to MetalHLO are documented in this file.
 - P1: No semantic versioning or release process
 - P1: Large core files need modularization (CodeGenerator.swift ~485KB, MPSGraphCompiler.swift ~277KB, Parser.swift ~217KB)
 - P2: Typed IR-based backend routing instead of string matching
-- P2: Reduce bus factor with contributor docs and backup maintainers
+- P2: Backup maintainer or release owner needed (contributor docs added)
