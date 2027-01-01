@@ -72,8 +72,7 @@ public final class Client: @unchecked Sendable {
     /// - Throws: `MetalHLOError.parseFailed` or `MetalHLOError.compilationFailed`.
     /// - Returns: A compiled `Executable` ready for execution.
     public func compile(_ mlir: String) throws -> Executable {
-        let config = CompilationConfig(optimizationLevel: .O2)
-        return try compile(mlir, config: config)
+        try withNarrowOutputs(try compileMPSGraph(mlir), source: mlir)
     }
 
     /// Records which of the program's results are declared f8E4M3FN, so the
